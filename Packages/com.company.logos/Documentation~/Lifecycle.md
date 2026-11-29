@@ -16,6 +16,8 @@
 
 自定义处理器模式直接返回 `LogosSession`；本地留存和上传模式使用返回对象的 `UnitySession` 访问以下接口。保存 `UnityInstanceId` 和 `Generation` 随宿主通知传回，`TryAttach(instanceId, generation)` 可确认当前运行实例。
 
+启用本地留存时，初始化成功后即可继续加载场景。历史文件在后台恢复，耗时取决于已有日志量和设备。接入方可以通过存储健康快照观察 `Ready`，页面渲染和普通业务流程无需等待这个状态。仅切换前后台且沿用原会话时，继续向原会话发送生命周期通知即可。[本地留存与恢复](local-journal.md)
+
 ## 登录、切号与页面访问
 
 - **更新用户**。登录或切号请求发起时保存 `Generation` 和 `Context.IdentityContextVersion`。在主线程调用 `UpdateUser(generation, expectedIdentityVersion, diagnosticUserId, out identityVersion)`。使用后台映射的诊断标识，登出传 `null`。启动时身份为匿名，恢复登录态后再绑定。

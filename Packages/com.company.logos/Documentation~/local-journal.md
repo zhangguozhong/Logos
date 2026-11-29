@@ -37,6 +37,10 @@ bool installed = LogosSdk.TryInitialize(
 
 初始化时可通过 `owner.GetHealthSnapshot()` 观察 `MappedBufferInitializing` 和 `MappedBufferActive`，通过 `MappedBlocksRecovered` 查看重启时恢复或已提交核对的块数。恢复需要可信时间、匹配的密钥和有效的本地文件。异常退出时，仍在队列或尚未封装的记录可能丢失，突然断电后的持久性也受设备和文件系统影响。
 
+## 启动期间记录关键事件
+
+历史恢复期间仍可尝试提交显式 Error、Fatal 和关键业务 Info，并检查调用返回值。`Accepted` 表示本次提交已获接收。若进程在记录获得持久保护前终止，这条日志仍可能丢失。排查时分别核对提交结果、存储就绪状态和最终可读记录。
+
 ## 失败与恢复
 
 | 观察到的情况 | 接入方处理 |
