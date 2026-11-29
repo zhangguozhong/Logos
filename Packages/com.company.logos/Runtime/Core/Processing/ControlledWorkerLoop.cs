@@ -20,11 +20,31 @@ namespace Logos
             get;
             set;
         }
-        private WorkerControlContext ControlContext(WorkerControlPhase phase)
+        private bool deferRecoveryWindow, resumeDeferredRecovery, usedRecoveryWindow;
+        private long recoveryWindowDeadline;
+
+        // Called only by the worker's first-start journal block path.
+        internal bool TryBeginRecoveryWindow(WorkerControlContext original, long estimateTicks, out WorkerControlContext context)
+        {
+            context = original;
+            if (stop.Requested || original.Phase != WorkerControlPhase.Running)
+                return true;
+            long available = Math.Max(0, recoveryWindowDeadline - clock.TimestampTicks);
+            if (!resumeDeferredRecovery && windowSpent > 0 && estimateTicks > available)
+            {
+                deferRecoveryWindow = true;
+                return false;
+            }
+            resumeDeferredRecovery = false;
+            usedRecoveryWindow = true;
+            context = new WorkerControlContext(clock, stop, recoveryWindowDeadline, original.Phase, queue);
+            return true;
+        }
+        private WorkerControlContext ControlContext(WorkerControlPhase phase, BackgroundLogWorker recoveryScheduler = null)
         {
             long now = clock.TimestampTicks;
             long remaining = Math.Max(0, Math.Min(options.WorkerBudgetTicks - batchSpent, options.WorkerWindowBudgetTicks - windowSpent));
-            return new WorkerControlContext(clock, stop, AddSaturated(now, remaining), phase, queue);
+            return new WorkerControlContext(clock, stop, AddSaturated(now, remaining), phase, queue, recoveryScheduler);
         }
         private void ChargeWork(long begin, long allowance)
         {
@@ -43,7 +63,9 @@ namespace Logos
         private WorkerControlResult StepControl(WorkerControlPhase phase)
         {
             long begin = clock.TimestampTicks;
-            var context = ControlContext(phase);
+            usedRecoveryWindow = false;
+            recoveryWindowDeadline = AddSaturated(begin, Math.Max(0, options.WorkerWindowBudgetTicks - windowSpent));
+            var context = ControlContext(phase, this);
             long allowance = context.RemainingBudgetTicks;
             try
             {
@@ -55,6 +77,8 @@ namespace Logos
             }
             finally
             {
+                if (usedRecoveryWindow)
+                    allowance = recoveryWindowDeadline - begin;
                 ChargeWork(begin, allowance);
             }
         }
@@ -96,6 +120,14 @@ namespace Logos
                         DrainOutcomes();
                         if (stop.ShouldCancel(clock.TimestampTicks))
                             continue;
+                        if (deferRecoveryWindow && !stop.Requested)
+                            continue;
+                        if (usedRecoveryWindow && !stop.Requested && batchSpent >= options.WorkerBudgetTicks
+                            && windowSpent < options.WorkerWindowBudgetTicks && clock.TimestampTicks >= cooldownUntil)
+                        {
+                            WaitControlled();
+                            continue;
+                        }
                         if (batchSpent >= options.WorkerBudgetTicks || windowSpent >= options.WorkerWindowBudgetTicks)
                             continue;
                     }
@@ -264,7 +296,8 @@ namespace Logos
                 if (!queue.HasQueuedInput)
                     return false;
                 bool holdNewNormal = holdNewNormalUntilRetry && !stop.Requested && begin < retryIdentityTicks;
-                if (!queue.TryPinHead(buffered.ReadyClassMask & ~blockedClasses, out pin, out var decision, holdNewNormal, resolveStartup: true))
+                var early = (buffered as IEarlyStartupProcessor)?.EarlyStartupClasses ?? LogClassMask.None;
+                if (!queue.TryPinHead(buffered.ReadyClassMask & ~blockedClasses, out pin, out var decision, holdNewNormal, resolveStartup: true, earlyClasses: early & ~blockedClasses))
                 {
                     contention = decision == QueueTakeDecision.ContentionRejected;
                     return false;
@@ -327,10 +360,11 @@ namespace Logos
         private void ResolveCurrentPin(bool remove, AdmissionReason? reason)
         {
             LogRecord record = pin.Record;
+            bool transferred = remove && !reason.HasValue;
+            if (!queue.ResolvePin(pin, remove, transferred) && !(remove && queue.ResolvePin(pin, true, transferred, confirmPrevious: true)))
+                throw new InvalidOperationException("Lost worker pin identity.");
             if (reason.HasValue)
                 Interlocked.Increment(ref bufferedDrops[(int)record.Level * HealthCounters.ReasonCount + (int)reason.Value]);
-            if (!queue.ResolvePin(pin, remove, remove && !reason.HasValue))
-                throw new InvalidOperationException("Lost worker pin identity.");
             Interlocked.Decrement(ref inFlightByLevel[(int)record.Level]);
             batch[0] = null;
             pin = default;
@@ -400,7 +434,12 @@ namespace Logos
                 next = Math.Min(stop.Deadline, Math.Min(next, DrainRepeatTail == null ? nextControlAttempt : nextTerminalTail));
             int wait = next == long.MaxValue ? Timeout.Infinite : ToMilliseconds(Math.Max(0, next - now));
             InputProbeForTest?.Invoke(WorkerInputProbePhase.BeforeWait);
-            WaitForInput(IdentityWait(wait));
+            int milliseconds = IdentityWait(wait);
+            bool signaled = WaitForInput(milliseconds);
+            // 正常定时让出结束后才开始新的批切片；立即探测、提前唤醒和超支退避均沿用原预算。
+            if (milliseconds > 0 && !signaled && !stop.Requested && now >= cooldownUntil
+                && windowSpent < options.WorkerWindowBudgetTicks)
+                batchSpent = 0;
         }
     }
 }

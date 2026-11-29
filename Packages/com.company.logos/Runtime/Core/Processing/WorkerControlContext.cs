@@ -15,6 +15,7 @@ namespace Logos
         private readonly IMonotonicClock clock;
         private readonly WorkerStopSignal stop;
         private readonly long workDeadline;
+        internal readonly BackgroundLogWorker RecoveryScheduler;
         public WorkerControlPhase Phase
         {
             get;
@@ -35,13 +36,14 @@ namespace Logos
         public bool HasQueuedInput => !(Admission is IWorkerQueuedInput input) || input.HasQueuedInput;
         internal IMonotonicClock Clock => clock;
         internal WorkerControlContext LimitDeadline(long deadline) => new WorkerControlContext(clock, stop, Math.Min(workDeadline, deadline), Phase, Admission);
-        internal WorkerControlContext(IMonotonicClock clock, WorkerStopSignal stop, long deadline, WorkerControlPhase phase, ILogAdmissionController admission)
+        internal WorkerControlContext(IMonotonicClock clock, WorkerStopSignal stop, long deadline, WorkerControlPhase phase, ILogAdmissionController admission, BackgroundLogWorker recoveryScheduler = null)
         {
             this.clock = clock;
             this.stop = stop;
             workDeadline = deadline;
             Phase = phase;
             Admission = admission;
+            RecoveryScheduler = recoveryScheduler;
         }
     }
 }

@@ -14,7 +14,7 @@ namespace Logos.Storage
         public long DerivedPersistedRecords => derivedPersistedCount;
         private int OwnedOriginalCount()
         {
-            int count = normal.DirectCount + error.DirectCount;
+            int count = normal.DirectCount + error.DirectCount + EarlyOwnedCount;
             if (prepared != null && !prepared.IsEmpty && !prepared.Token.IsSynthetic)
                 count++;
             if (aggregation != null)
@@ -27,7 +27,7 @@ namespace Logos.Storage
         partial void NotifyRecordTerminal(long sequence, LogStorageOutcomeKind kind, AdmissionReason reason, DiagnosticRecordReference target);
         private bool DiagnosticOwned => prepared != null && (!prepared.IsEmpty || (aggregation != null && !aggregation.IsEmpty) || (incident?.Active ?? false));
         // 两个块、prepared、两个桶以及未来现场槽都预留唯一终态序列。
-        private ulong OutcomeReserve => prepared == null ? 2UL : 8UL;
+        private ulong OutcomeReserve => (prepared == null ? 2UL : 8UL) + (mappedRequested ? 4UL : 0UL);
         private ulong NextOutcomeSequence()
         {
             if (outcomeSequence == ulong.MaxValue)

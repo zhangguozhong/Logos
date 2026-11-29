@@ -62,17 +62,20 @@ namespace Logos.Storage
         }
 
         internal BlockMetadata(VerifiedFileHeader h, LogRecord r, byte[] fingerprint)
+            : this(h, r.Context, r.Level, r.UtcTimestamp.Ticks, r.Sequence, fingerprint) { }
+
+        internal BlockMetadata(VerifiedFileHeader h, LogContext context, LogLevel level, long utc, long sequence, byte[] fingerprint)
         {
-            Context = r.Context;
+            Context = context;
             ContextBytes = Context.BlockSnapshotBytes;
             FileHeaderHash = (byte[])h.Hash.Clone();
             DayId = h.DayId;
             PolicyVersion = h.PolicyVersion;
-            IsErrorClass = r.Level >= LogLevel.Error;
-            IdentityContextVersion = r.Context.IdentityContextVersion;
+            IsErrorClass = level >= LogLevel.Error;
+            IdentityContextVersion = context.IdentityContextVersion;
             RecordCount = 1;
-            MinimumUtcTicks = MaximumUtcTicks = r.UtcTimestamp.Ticks;
-            MinimumSequence = MaximumSequence = r.Sequence;
+            MinimumUtcTicks = MaximumUtcTicks = utc;
+            MinimumSequence = MaximumSequence = sequence;
             Fingerprint = fingerprint;
         }
     }

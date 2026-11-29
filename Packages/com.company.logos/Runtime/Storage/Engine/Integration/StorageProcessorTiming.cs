@@ -86,6 +86,7 @@ namespace Logos.Storage
                 return FinishStep(context, true);
             if (journal.Clear.IsActive)
             {
+                if (StepMappedBeforeClear(context)) return FinishStep(context, true);
                 clearWorkTurn = !clearWorkTurn;
                 if (clearWorkTurn && clearTargets != null && !clearTargets.Contains(activeDay) && ProcessOneSlot(context, context.Phase == WorkerControlPhase.Stopping ? BlockSealReason.Stop : BlockSealReason.None))
                     return FinishStep(context, true);
@@ -154,7 +155,9 @@ namespace Logos.Storage
                     retried = journal.RequestRecoveryRetry();
                     nextProbe = Add(now, StorageRuntimeLimits.MaintenanceIntervalTicks);
                 }
+                if (TryPrepareEarlyMapping()) return FinishStep(context, true);
                 JournalStatus before = journal.Status;
+                earlyTurnTaken = false;
                 journal.Step(JournalStepContext.FromWorker(context));
                 if (journal.Status == JournalStatus.Blocked && (before != JournalStatus.Blocked || retried))
                     nextProbe = Add(now, StorageRuntimeLimits.MaintenanceIntervalTicks);
@@ -363,7 +366,9 @@ namespace Logos.Storage
                 state = QuotaAdmissionState.DayTransition;
                 n = e = AdmissionReason.DayTransition;
             }
-            else if (journal.CurrentEffectiveDay.HasValue && observation.UtcNow.Ticks / TimeSpan.TicksPerDay != journal.CurrentEffectiveDay.Value)
+            else if (journal.CurrentEffectiveDay.HasValue && observation.UtcNow.Ticks / TimeSpan.TicksPerDay != journal.CurrentEffectiveDay.Value
+                && !(mappedRequested && !startupSettled && journal.Status == JournalStatus.Recovering
+                    && observation.Trust == JournalTimeTrust.Confirmed && observation.UtcNow.Ticks / TimeSpan.TicksPerDay > journal.CurrentEffectiveDay.Value))
             {
                 state = QuotaAdmissionState.Closed;
                 n = e = journal.TimeDecision.Kind == JournalTimeDecisionKind.TimeUncertain ? AdmissionReason.TimeUncertain : AdmissionReason.TimeConfirmationRequired;

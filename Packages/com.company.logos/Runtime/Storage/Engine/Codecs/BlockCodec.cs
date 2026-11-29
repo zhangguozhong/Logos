@@ -16,12 +16,10 @@ namespace Logos.Storage
         private readonly Func<SHA256> createContextHash;
         // 编解码器由单个工作线程独占；只复用非密钥摘要资源，不缓存上下文或校验结果。
         private SHA256 contextHash;
-        private readonly byte[] compressed = new byte[65536],
-            payload = new byte[65536],
-            plaintext = new byte[65536],
-            headerScratch = new byte[256],
-            contextScratch = new byte[2048],
-            epoch = new byte[16];
+        private readonly BlockCodecBuffers buffers;
+        private readonly byte[] compressed, payload, plaintext, headerScratch, contextScratch;
+        private readonly byte[] epoch = new byte[16];
+        internal int PrivateWorkspaceBytes => epoch.Length;
         private bool epochReady,
             exhausted,
             disposed;
@@ -37,7 +35,7 @@ namespace Logos.Storage
             UnityVisitDomain = Encoding.ASCII.GetBytes("Logos.Storage/UnityVisit/v1\0"),
             UnityInstanceDomain = Encoding.ASCII.GetBytes("Logos.Storage/UnityInstance/v1\0");
         public const int MinPhysicalWireBlockBytes = 320;
-        public int WorkspaceBytes => 3 * 65536 + 256 + 2048 + 16;
+        public int WorkspaceBytes => buffers.Bytes + PrivateWorkspaceBytes;
 
         public BlockCodec(RecordCodec records)
             : this(records, new CryptoEntropy())
@@ -48,18 +46,27 @@ namespace Logos.Storage
             RecordCodec records,
             IStorageEntropy entropy,
             Action<DecodeOperation> beforeDecodeOperation = null,
-            Func<SHA256> createContextHash = null
+            Func<SHA256> createContextHash = null,
+            BlockCodecBuffers buffers = null
         )
         {
             this.records = records ?? throw new ArgumentNullException(nameof(records));
             this.entropy = entropy ?? throw new ArgumentNullException(nameof(entropy));
             this.beforeDecodeOperation = beforeDecodeOperation;
             this.createContextHash = createContextHash ?? SHA256.Create;
+            this.buffers = buffers ?? new BlockCodecBuffers();
+            compressed = this.buffers.Compressed;
+            payload = this.buffers.Payload;
+            plaintext = this.buffers.Plaintext;
+            headerScratch = this.buffers.Header;
+            contextScratch = this.buffers.Context;
+            this.buffers.Attach();
         }
 
         // 新协议容器获得独立 epoch，不重新分配编解码工作区。
         internal void BeginIndependentContainer()
         {
+            using var access = buffers.Enter();
             Check();
             if (exhausted)
                 throw new System.Security.Cryptography.CryptographicException("Codec crypto unavailable.");
@@ -74,15 +81,47 @@ namespace Logos.Storage
             LogRecord record
         )
         {
+            using var access = buffers.Enter();
+            return CreateBlockMetadataWhileHeld(header, key, record);
+        }
+
+        private BlockMetadata CreateBlockMetadataWhileHeld(VerifiedFileHeader header, KeyMaterial key, LogRecord record)
+        {
             Check();
             CheckFile(header, key);
             if (record == null)
                 throw new ArgumentNullException(nameof(record));
-            var metadata = new BlockMetadata(header, record, Fingerprint(record.Context));
+            return CreateMetadata(header, key, record.Context, record.Level, record.UtcTimestamp.Ticks, record.Sequence);
+        }
+
+        // 仅限当前解码栈帧，绑定已经复验的头、密钥及持有工作区的编解码器。
+        internal readonly ref struct VerifiedDecode
+        {
+            private readonly BlockCodec owner;
+            private readonly VerifiedFileHeader header;
+            private readonly KeyMaterial key;
+
+            internal VerifiedDecode(BlockCodec owner, VerifiedFileHeader header, KeyMaterial key)
+            {
+                CheckFile(header, key);
+                this.owner = owner;
+                this.header = header;
+                this.key = key;
+            }
+
+            internal bool Present => owner != null;
+
+            internal BlockMetadata First(LogContext context, LogLevel level, long utc, long sequence)
+                => owner.CreateMetadata(header, key, context, level, utc, sequence);
+        }
+
+        private BlockMetadata CreateMetadata(VerifiedFileHeader header, KeyMaterial key, LogContext context, LogLevel level, long utc, long sequence)
+        {
+            var metadata = new BlockMetadata(header, context, level, utc, sequence, Fingerprint(context));
             byte[] mac = key.CopyAuthenticationKey();
             try
             {
-                FillDigests(metadata.Digests, header, record.Context, mac);
+                FillDigests(metadata.Digests, header, context, mac);
                 return metadata;
             }
             finally
@@ -94,6 +133,12 @@ namespace Logos.Storage
 
         /// <summary>先检查上下文一致性，再推进摘要。调用者仅在 TryEncode 成功后调用。</summary>
         public bool TryIncludeRecord(BlockMetadata metadata, LogRecord record)
+        {
+            using var access = buffers.Enter();
+            return TryIncludeRecordWhileHeld(metadata, record);
+        }
+
+        private bool TryIncludeRecordWhileHeld(BlockMetadata metadata, LogRecord record)
         {
             Check();
             if (
@@ -263,6 +308,7 @@ namespace Logos.Storage
             out BlockSealFailure failure
         )
         {
+            using var access = buffers.Enter();
             Check();
             written = 0;
             failure = BlockSealFailure.InvalidInput;
@@ -481,8 +527,17 @@ namespace Logos.Storage
             int length
         )
         {
+            return DecodeCore(h, key, wire, offset, length, false);
+        }
+
+        internal DecodedBlock VerifyForRecovery(VerifiedFileHeader h, KeyMaterial key, byte[] wire, int offset, int length)
+            => DecodeCore(h, key, wire, offset, length, true);
+
+        private DecodedBlock DecodeCore(VerifiedFileHeader h, KeyMaterial key, byte[] wire, int offset, int length, bool recovery)
+        {
+            using var access = buffers.Enter();
             Check();
-            CheckFile(h, key);
+            var verified = new VerifiedDecode(this, h, key);
             if (
                 wire == null
                 || offset < 0
@@ -563,17 +618,28 @@ namespace Logos.Storage
                     Buffer.BlockCopy(payload, 0, plaintext, 0, plainLength);
                 else
                     Inflate(payloadLength, plainLength);
-                LogRecord[] decoded = records.Decode(plaintext, 0, plainLength);
-                if (decoded.Length != Wire.U16(headerScratch, 68))
+                BlockMetadata expected;
+                LogRecord[] decoded;
+                if (recovery)
+                {
+                    decoded = Array.Empty<LogRecord>();
+                    expected = records.VerifyRecords(plaintext, plainLength, verified);
+                }
+                else
+                {
+                    decoded = records.Decode(plaintext, 0, plainLength);
+                    var first = decoded[0];
+                    expected = verified.First(first.Context, first.Level, first.UtcTimestamp.Ticks, first.Sequence);
+                    for (int i = 1; i < decoded.Length; i++)
+                        if (!TryIncludeRecordWhileHeld(expected, decoded[i]))
+                            throw new StorageFormatException();
+                }
+                if (expected.RecordCount != Wire.U16(headerScratch, 68))
                     throw new StorageFormatException();
-                var expected = CreateBlockMetadata(h, key, decoded[0]);
-                for (int i = 1; i < decoded.Length; i++)
-                    if (!TryIncludeRecord(expected, decoded[i]))
-                        throw new StorageFormatException();
                 Array.Clear(contextScratch, 0, 256);
                 WriteMetadata(contextScratch, 0, expected);
                 if (
-                    (decoded[0].Level >= LogLevel.Error ? 1 : 0) != headerScratch[24]
+                    (expected.IsErrorClass ? 1 : 0) != headerScratch[24]
                     || !Wire.Equal(contextScratch, 68, headerScratch, 68, 36)
                     || !Wire.Equal(contextScratch, 120, headerScratch, 120, 136)
                 )
@@ -679,11 +745,9 @@ namespace Logos.Storage
         {
             if (disposed)
                 return;
-            Wire.Clear(compressed);
-            Wire.Clear(payload);
-            Wire.Clear(plaintext);
-            Wire.Clear(headerScratch);
-            Wire.Clear(contextScratch);
+            using var access = buffers.Enter();
+            if (disposed) return;
+            buffers.DetachWhileHeld();
             Wire.Clear(epoch);
             disposed = true;
             var hash = contextHash;

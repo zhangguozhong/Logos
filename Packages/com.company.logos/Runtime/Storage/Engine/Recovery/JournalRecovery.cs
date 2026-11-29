@@ -29,6 +29,7 @@ namespace Logos.Storage
             get;
             private set;
         }
+        internal bool HasBlockPrefix => stream.Length - position >= 256;
         internal long ConfirmedEnd => position;
         internal bool Complete
         {
@@ -133,7 +134,7 @@ namespace Logos.Storage
             DecodedBlock decoded;
             try
             {
-                decoded = codec.Decode(Header, key, scratch, 0, length);
+                decoded = codec.VerifyForRecovery(Header, key, scratch, 0, length);
             }
             catch (StorageFormatException)
             {

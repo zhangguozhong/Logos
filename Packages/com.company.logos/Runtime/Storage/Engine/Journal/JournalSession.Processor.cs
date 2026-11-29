@@ -38,12 +38,14 @@ namespace Logos.Storage
             CheckThread();
             VerifyOwner();
             string path = Path.Combine(directory, MappedSealedBuffer.FileName);
+            bool legacy = files.Exists(path);
+            if (!legacy) path = Path.Combine(directory, MappedSealedBuffer.V2FileName);
             bool exists = files.Exists(path);
             if (exists && !files.GetEntryInfo(path).IsRegularFile)
                 throw new IOException("Invalid sealed map path.");
-            if (!exists && !CanAllocateMappedBuffer(MappedSealedBuffer.FileBytes))
+            if (!exists && !CanAllocateMappedBuffer(MappedSealedBuffer.V2FileBytes))
                 return null;
-            try { return new MappedSealedBuffer(path, !exists, controlKey); }
+            try { return legacy ? new MappedSealedBuffer(path, false, controlKey) : MappedSealedBuffer.OpenV2(path, !exists, controlKey); }
             finally
             {
                 if (!exists)
@@ -54,6 +56,13 @@ namespace Logos.Storage
         internal JournalAppendResult RecoverMappedAppend(ReadOnlySpan<byte> wire, long previousOffset,
             MappedSealedBuffer mapped, bool error, WriteRateLimiter rate, long now)
         {
+            return RecoverMappedAppend(wire, previousOffset, mapped, error ? 5 : 4, rate, now);
+        }
+
+        internal JournalAppendResult RecoverMappedAppend(ReadOnlySpan<byte> wire, long previousOffset,
+            MappedSealedBuffer mapped, int slotIndex, WriteRateLimiter rate, long now)
+        {
+            bool error = MappedSealedBuffer.IsErrorSlot(slotIndex);
             CheckThread();
             VerifyOwner();
             if (Status != JournalStatus.Ready || IsCurrentClearTarget || current.Tombstone)
@@ -85,7 +94,7 @@ namespace Logos.Storage
             if (!rate.TryAcquire(error, wire.Length, now, out _))
                 return JournalAppendResult.NotReady;
             if (previousOffset < 0)
-                mapped.BindAppend(error, position);
+                mapped.BindAppend(slotIndex, position);
             return TryAppendMapped(wire, current.DayId);
         }
 

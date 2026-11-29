@@ -67,6 +67,7 @@ namespace Logos.Storage
             private set;
         }
         // 普通分页观察算作进展；失败扫描等待低频重试则不算。
+        internal bool AllowsEarlyInventory => IsReady && !unsafeEntry && !UploadUsageUnknown && MetadataBytes <= StorageOptions.MetadataBudgetBytes;
         internal bool InventoryInProgress => !IsReady && nextScanAttemptTimestamp == 0;
         public int LastStepEntries
         {
@@ -185,8 +186,19 @@ namespace Logos.Storage
                 string path = entries.Current;
                 var info = files.GetEntryInfo(path);
                 string name = Path.GetFileName(path);
-                if (name == UploadDirectoryName && !info.IsRegularFile)
+                if (name == UploadDirectoryName)
                 {
+                    if (!info.IsPlainDirectory)
+                    {
+                        unsafeEntry = UploadUsageUnknown = true;
+                        if (info.IsRegularFile)
+                        {
+                            fileBytes = checked(fileBytes + info.Length);
+                            UnknownBytes = checked(UnknownBytes + info.Length);
+                        }
+                        continue;
+                    }
+
                     HasUploadWorkspace = info.IsPlainDirectory;
                     // 暂存目录只含一层文件。重解析点与符号链接均不可进入。
                     if (info.IsPlainDirectory && Interlocked.Read(ref managedUploadBytes) < 0)

@@ -33,6 +33,8 @@ namespace Logos.Storage
         private Stream openingStateStream;
         private IEnumerator<string> entries;
         private JournalRecovery recovery;
+        private bool initialRecovery = true;
+        private long lastRecoveryBlockTicks;
         private JournalDayState recoveringDay;
         private bool recoveringDayRepair;
         private readonly ReadLeaseRegistry readers = new ReadLeaseRegistry();
@@ -134,6 +136,13 @@ namespace Logos.Storage
             IJournalFileSystem fileSystem = null,
             IDirectoryLeaseProvider leases = null
         )
+            : this(options, directory, keys, admission, fileSystem, leases, null)
+        {
+        }
+
+        internal JournalSession(FrozenStorageOptions options, string directory, IStorageKeyProvider keys,
+            IJournalDirectoryAdmission admission, IJournalFileSystem fileSystem, IDirectoryLeaseProvider leases,
+            BlockCodecBuffers buffers)
         {
             configured = options ?? throw new ArgumentNullException(nameof(options));
             this.directory = directory ?? throw new ArgumentNullException(nameof(directory));
@@ -143,7 +152,7 @@ namespace Logos.Storage
             directoryQuota = new DirectoryQuota(files, directory, GetUploadFileOwner);
             this.leases = leases ?? new DirectoryLeaseProvider();
             records = new RecordCodec(new LoggingOptions());
-            codec = new BlockCodec(records);
+            codec = new BlockCodec(records, new CryptoEntropy(), buffers: buffers);
             Clear = new ClearCoordinator(this);
             DropStatistics = new DropStatisticsCheckpoint(CheckThread);
         }
@@ -249,12 +258,23 @@ namespace Logos.Storage
                 {
                     // 每块独立做完整 Decode。首个单元保持原有停止推进语义，后续单元逐个检查预算；
                     // 即使调用者传入无限截止时间，单步也最多读取 8 个 MaxWireBlockBytes 的块。
+                    if (initialRecovery && context.IsWorkerControlled && !context.StopRequested
+                        && recovery.HasBlockPrefix && !context.TryBeginRecoveryWindow(lastRecoveryBlockTicks, out context))
+                        return;
+                    long unitStart = System.Diagnostics.Stopwatch.GetTimestamp();
                     for (int unit = 0; unit < 8; unit++)
                     {
                         RecoverOneBlock();
-                        if (recovery == null || !recovery.AuthenticatedBlockLastStep
-                            || context.ShouldYield || context.StopRequested)
+                        if (recovery == null || !recovery.AuthenticatedBlockLastStep)
                             break;
+
+                        // 用本次刚完成的块估计下一块的耗时，避免在预算不足时再启动完整解码。
+                        long now = System.Diagnostics.Stopwatch.GetTimestamp();
+                        lastRecoveryBlockTicks = now - unitStart;
+                        if (context.ShouldYield || context.StopRequested
+                            || context.DeadlineTimestamp - now < lastRecoveryBlockTicks)
+                            break;
+                        unitStart = now;
                     }
                     return;
                 }
@@ -273,7 +293,8 @@ namespace Logos.Storage
 
                 if (phase == 2)
                 {
-                    ScanDayPage(context);
+                    if (!StepEarlyInventory(context))
+                        ScanDayPage(context);
                     return;
                 }
 
@@ -398,7 +419,7 @@ namespace Logos.Storage
                     store.WriteDay(current, controlKey, true);
                     store.WriteGlobalBoth(global, controlKey);
                     SaveSummary(current);
-                    phase = 6;
+                    phase = EarlyMappingRequested ? 2 : 6;
                     return;
                 }
 
@@ -686,9 +707,9 @@ namespace Logos.Storage
             dataKey =
                 current.Tombstone ? null
                 : current.Exists ? JournalIo.Acquire(keys, current.DataKeyId)
-                : JournalIo.Acquire(keys, null);
+                : AcquireNewDayKey();
             if (!current.Exists && !current.Tombstone)
-                CurrentHeader = FileHeaderCodec.Create(
+                CurrentHeader = ReusableStartupHeader() ?? FileHeaderCodec.Create(
                     current.DayId,
                     current.FileLimit,
                     current.ErrorLimit,
@@ -713,6 +734,7 @@ namespace Logos.Storage
                 quota.SetRecoveredUsage(current.NormalBytes, current.ErrorBytes);
             if (current.Tombstone)
                 quota.CloseBoth();
+            initialRecovery = false;
             Status = JournalStatus.Ready;
             if (requestedDay > global.HighestDay)
                 PublishNewDay(requestedDay);
@@ -879,6 +901,8 @@ namespace Logos.Storage
             DisposeOne(store, ref failure);
             if (store?.ResourcesClosed ?? true)
                 store = null;
+            DisposeOne(earlyKey, ref failure);
+            earlyKey = null;
             DisposeOne(dataKey, ref failure);
             dataKey = null;
             DisposeOne(rotationKey, ref failure);

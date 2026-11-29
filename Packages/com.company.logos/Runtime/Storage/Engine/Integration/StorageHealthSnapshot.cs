@@ -107,11 +107,18 @@ namespace Logos.Storage
         /// <summary>包含已经写入、仅回收映射槽的情况。</summary>
         public long MappedBlocksRecovered { get; }
         public long MappedBlocksRejected { get; }
+        // Distinct startup heads held in memory until ordinary Ready transfer.
+        public long LeftInMemorySlotFull { get; }
+        public long LeftInMemoryBlockTooLarge { get; }
+        public long LeftInMemoryQuota { get; }
 
         internal StorageHealthSnapshot(JournalSession session, int owned, long committed, long dropped, StorageIoMeasurements io,
             BlockSealStatistics normalSeals, BlockSealStatistics errorSeals, long represented = 0, long derived = 0, long diagnosticBudgetRejections = 0, bool mappedActive = false, bool mappedInitializing = false,
-            long mappedPublished = 0, long mappedBytes = 0, long mappedRecovered = 0, long mappedRejected = 0)
+            long mappedPublished = 0, long mappedBytes = 0, long mappedRecovered = 0, long mappedRejected = 0, long slotFull = 0, long blockTooLarge = 0, long quota = 0)
         {
+            LeftInMemorySlotFull = slotFull;
+            LeftInMemoryBlockTooLarge = blockTooLarge;
+            LeftInMemoryQuota = quota;
             MappedBufferActive = mappedActive;
             MappedBufferInitializing = mappedInitializing;
             MappedBlocksPublished = mappedPublished;
@@ -159,7 +166,8 @@ namespace Logos.Storage
             lock (healthGate)
                 health = new StorageHealthSnapshot(journal, OwnedOriginalCount(), committedCount, droppedCount, io, normal.SealStatistics, error.SealStatistics, representedCount, derivedPersistedCount, diagnosticBudgetRejections,
                     mappedBuffer != null && mappedRecoverySlot == 2, mappedRequested && mappedRecoverySlot != 2,
-                    mappedBlocksPublished, mappedBytesPublished, mappedBlocksRecovered, mappedBlocksRejected);
+                    mappedBlocksPublished, mappedBytesPublished, mappedBlocksRecovered, mappedBlocksRejected,
+                    leftInMemorySlotFull, leftInMemoryBlockTooLarge, leftInMemoryQuota);
         }
     }
 }

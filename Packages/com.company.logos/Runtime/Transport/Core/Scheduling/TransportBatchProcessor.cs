@@ -4,7 +4,7 @@ using Logos.Storage;
 namespace Logos.Transport
 {
     // 组合运行于原 Core 工作线程。Storage 仍是唯一 Journal 所有者。
-    internal sealed class TransportBatchProcessor : IStartupLogProcessor, IIncidentInfoDurableProcessor, ILogAppLifecycleReceiver, IClearMemoryBarrier
+    internal sealed class TransportBatchProcessor : IStartupLogProcessor, IEarlyStartupProcessor, IIncidentInfoDurableProcessor, ILogAppLifecycleReceiver, IClearMemoryBarrier
     {
         private readonly StorageBatchProcessor storage;
         internal TransferStateStore Store
@@ -92,6 +92,7 @@ namespace Logos.Transport
             Coordinator = new TransferCoordinator(journal, Store, new TransferAccessController(), service, keys, policy, installation, destination);
             storage.AttachAuxiliaryBarrier(this);
         }
+        LogClassMask IEarlyStartupProcessor.EarlyStartupClasses => storage.EarlyStartupClasses;
         public LogClassMask ReadyClassMask => storage.ReadyClassMask;
         public long NextWakeTicks => (controls?.HasQueued ?? false) ? 0 : Math.Min(Interlocked.Read(ref nextWake), storage.NextWakeTicks);
         internal void WakeControl() => Interlocked.Exchange(ref nextWake, 0);

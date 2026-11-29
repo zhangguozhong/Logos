@@ -3,7 +3,7 @@ using System.Threading;
 namespace Logos.Storage
 {
     /// <summary>单工作线程的有界存储所有者。构造仅分配；所有 I/O 都属于 Step。</summary>
-    public sealed partial class StorageBatchProcessor : IStartupLogProcessor, IIncidentInfoDurableProcessor, IClearMemoryBarrier, ILogAppLifecycleReceiver
+    public sealed partial class StorageBatchProcessor : IStartupLogProcessor, IEarlyStartupProcessor, IIncidentInfoDurableProcessor, IClearMemoryBarrier, ILogAppLifecycleReceiver
     {
         private readonly JournalSession journal;
         private readonly StorageIoMeasurements io;
@@ -40,11 +40,12 @@ namespace Logos.Storage
         }
 #endif
         public long NextWakeTicks => Interlocked.Read(ref nextWake);
-        public int FixedWorkspaceBytes => journal.FixedWorkspaceBytes + records.WorkspaceBytes + blocks.WorkspaceBytes
+        // Journal 的预算已包含共享数组，这里只追加写侧 codec 私有的 epoch。
+        public int FixedWorkspaceBytes => journal.FixedWorkspaceBytes + records.WorkspaceBytes + blocks.PrivateWorkspaceBytes
             + normal.WorkspaceBytes + error.WorkspaceBytes + normal.ControlPayloadBytes + error.ControlPayloadBytes
             + (prepared?.WorkspaceBytes ?? 0) + (aggregation?.WorkspaceBytes ?? 0) + (incident?.WorkspaceBytes ?? 0)
             + 2048 // 诊断控制信箱、快照与有限 permit 的保守固定载荷预算。
-            + (mappedRequested ? MappedSealedBuffer.FileBytes + 4096 + 512 : 0)
+            + (mappedRequested ? MappedSealedBuffer.V2FileBytes + 4096 + 512 : 0)
             + 192 * sizeof(long) + 1024 * sizeof(long) + 1024;
         public LogClassMask ReadyClassMask
         {
@@ -78,7 +79,8 @@ namespace Logos.Storage
             try
             {
                 records = new RecordCodec(loggingOptions, sanitizer);
-                blocks = new BlockCodec(records);
+                var buffers = new BlockCodecBuffers();
+                blocks = new BlockCodec(records, new CryptoEntropy(), buffers: buffers);
                 if (loggingOptions.Diagnostics.Enabled)
                 {
                     if (loggingOptions.Diagnostics.AggregationEnabled || loggingOptions.Diagnostics.IncidentEnabled)
@@ -91,7 +93,9 @@ namespace Logos.Storage
                 normal = new BoundedBlockStaging(false, records, blocks);
                 error = new BoundedBlockStaging(true, records, blocks);
                 io = new StorageIoMeasurements(fileSystem ?? new SystemJournalFileSystem());
-                journal = new JournalSession(storageOptions, directory, keys, io, leases);
+                journal = new JournalSession(storageOptions, directory, keys, null, io, leases, buffers);
+                journal.EarlyMappingRequested = mappedRequested;
+                if (mappedRequested) earlyOwners = new EarlyOwner[6];
                 if (FixedWorkspaceBytes > StorageRuntimeLimits.MaxPreallocatedWorkspaceBytes)
                     throw new ArgumentException("Aggregate storage workspace exceeds one MiB.", nameof(loggingOptions));
                 PublishHealth();
@@ -133,6 +137,8 @@ namespace Logos.Storage
             lastNow = context.NowTicks;
             DiagnosticControlBoundaryChanged();
             LogRecord record = batch[0];
+            if (mappedRequested && record != null && !record.QuotaDayTag.HasValue && earlyHeader != null)
+                return TryTransferEarly(record, context);
             if (record == null || !record.QuotaDayTag.HasValue || record.QuotaDayTag.Value.DayId != activeDay)
                 return Failed(AdmissionReason.StaleQuotaDay);
             bool isError = record.Level >= LogLevel.Error;
@@ -189,13 +195,14 @@ namespace Logos.Storage
                 outcome = g;
                 found = true;
             }
-            return found;
+            return PeekEarlyOutcome(ref outcome, found);
         }
         // Core 对已发布结果的确认是释放对应存储所有权的边界；封块和写盘都可能早于这次调用。
         public bool AckOutcome(ulong sequence)
         {
             CheckWorker();
             bool ack = normal.AckOutcome(sequence) || error.AckOutcome(sequence) || (prepared?.Ack(sequence) ?? false) || (aggregation?.Ack(sequence) ?? false);
+            if (!ack) ack = AckEarlyOutcome(sequence);
             if (ack)
             {
                 WakeAt(0);
@@ -245,6 +252,7 @@ namespace Logos.Storage
             completed = true;
             InvalidateDiagnosticBudget();
             AdmissionReason drop = reason == WorkerFinalizationReason.ProcessorFault ? AdmissionReason.StorageFault : AdmissionReason.ShutdownDropped;
+            FinishEarlyOwners(AdmissionReason.UncertainIo);
             Publish(normal, appendUncertainNormal ? AdmissionReason.UncertainIo : drop);
             Publish(error, appendUncertainError ? AdmissionReason.UncertainIo : drop);
             DropDiagnostic(drop);

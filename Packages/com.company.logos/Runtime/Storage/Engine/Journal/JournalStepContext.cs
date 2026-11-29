@@ -19,6 +19,17 @@ namespace Logos.Storage
             get;
         }
         internal bool IsWorkerControlled => hasWorker;
+        internal bool TryBeginRecoveryWindow(long previousBlockTimestampTicks, out JournalStepContext result)
+        {
+            result = this;
+            if (!hasWorker || worker.RecoveryScheduler == null)
+                return true;
+            long estimate = (long)decimal.Ceiling((decimal)previousBlockTimestampTicks * TimeSpan.TicksPerSecond / Stopwatch.Frequency);
+            if (!worker.RecoveryScheduler.TryBeginRecoveryWindow(worker, estimate, out var extended))
+                return false;
+            result = FromWorker(extended);
+            return true;
+        }
         public bool StopRequested => hasWorker && worker.StopRequested;
         public bool ShouldYield => Cancellation.IsCancellationRequested
             || (hasWorker && (worker.IsCancellationRequested || worker.RemainingBudgetTicks == 0))

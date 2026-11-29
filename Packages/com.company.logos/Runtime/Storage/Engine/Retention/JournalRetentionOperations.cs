@@ -195,6 +195,7 @@ namespace Logos.Storage
             CheckThread();
             if (Status != JournalStatus.Blocked)
                 return false;
+            initialRecovery = false;
             bool transient = BlockReason == JournalBlockReason.IoFailed || BlockReason == JournalBlockReason.MetadataLimit;
             if (!transient && !(BlockReason == JournalBlockReason.LeaseUnavailable
                 && lease == null && lastLeaseFailure == DirectoryLeaseStatus.IoError))

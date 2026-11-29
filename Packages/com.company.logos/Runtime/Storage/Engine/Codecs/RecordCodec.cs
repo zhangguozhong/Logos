@@ -276,6 +276,18 @@ namespace Logos.Storage
 
         public LogRecord[] Decode(byte[] body, int offset, int length)
         {
+            return ParseRecords(body, offset, length, default, out _);
+        }
+
+        internal BlockMetadata VerifyRecords(byte[] body, int length, BlockCodec.VerifiedDecode verified)
+        {
+            ParseRecords(body, 0, length, verified, out var metadata);
+            return metadata;
+        }
+
+        private LogRecord[] ParseRecords(byte[] body, int offset, int length, BlockCodec.VerifiedDecode verified, out BlockMetadata metadata)
+        {
+            metadata = null;
             if (disposed)
                 throw new ObjectDisposedException(nameof(RecordCodec));
             if (
@@ -314,7 +326,8 @@ namespace Logos.Storage
                         device = new LogDeviceSnapshot(ReadDeviceField(body, ref at, end), ReadDeviceField(body, ref at, end),
                             ReadDeviceField(body, ref at, end), ReadDeviceField(body, ref at, end), ReadDeviceField(body, ref at, end));
                 }
-                var records = new LogRecord[count];
+                var records = !verified.Present ? new LogRecord[count] : Array.Empty<LogRecord>();
+                int firstContextStart = 0, firstContextLength = 0;
                 for (int i = 0; i < count; i++)
                 {
                     if (end - at < 4)
@@ -337,6 +350,47 @@ namespace Logos.Storage
                     at += 8;
                     long version = Wire.I64(body, at);
                     at += 8;
+                    if (verified.Present)
+                    {
+                        if (sequence < 0 || mono < 0 || version < 0 || utc < 0 || utc > DateTime.MaxValue.Ticks)
+                            throw new StorageFormatException();
+                        SkipText(body, ref at, 128, recordEnd, true);
+                        SkipText(body, ref at, 128, recordEnd, false);
+                        int idAt = at;
+                        SkipText(body, ref at, 128, recordEnd, true);
+                        SkipText(body, ref at, LogRecord.MaxMessageLength, recordEnd, false);
+                        SkipText(body, ref at, LogRecord.MaxStackLength, recordEnd, false);
+                        if (metadata == null)
+                        {
+                            firstContextStart = at;
+                            var context = new LogContext(ReadText(body, ref at, 128, recordEnd),
+                                ReadText(body, ref at, 128, recordEnd), ReadText(body, ref at, 128, recordEnd),
+                                version, user, device);
+                            firstContextLength = at - firstContextStart;
+                            metadata = verified.First(context, (LogLevel)level, utc, sequence);
+                        }
+                        else
+                        {
+                            // 首条上下文已经严格解码。连同长度前缀比较，避免不同字段拼接后误判相等。
+                            if (metadata.IdentityContextVersion != version || metadata.IsErrorClass != (level >= (byte)LogLevel.Error)
+                                || firstContextLength > recordEnd - at
+                                || !body.AsSpan(at, firstContextLength).SequenceEqual(body.AsSpan(firstContextStart, firstContextLength)))
+                                throw new StorageFormatException();
+                            at += firstContextLength;
+                            metadata.RecordCount++;
+                            metadata.MinimumUtcTicks = Math.Min(metadata.MinimumUtcTicks, utc);
+                            metadata.MaximumUtcTicks = Math.Max(metadata.MaximumUtcTicks, utc);
+                            metadata.MinimumSequence = Math.Min(metadata.MinimumSequence, sequence);
+                            metadata.MaximumSequence = Math.Max(metadata.MaximumSequence, sequence);
+                        }
+                        if (schema >= 2 && at < recordEnd)
+                        {
+                            var tail = ReadDiagnostic(body, ref at, recordEnd, user, device);
+                            tail.ValidateContainer((LogLevel)level, metadata.Context, ReadText(body, ref idAt, 128, recordEnd));
+                        }
+                        if (at != recordEnd) throw new StorageFormatException();
+                        continue;
+                    }
                     string source = ReadText(body, ref at, 128, recordEnd),
                         ev = ReadText(body, ref at, 128, recordEnd),
                         id = ReadText(body, ref at, 128, recordEnd),
@@ -380,6 +434,41 @@ namespace Logos.Storage
             if (string.IsNullOrWhiteSpace(field))
                 throw new StorageFormatException();
             return field;
+        }
+
+        // 正文只校验，短标识还须排除全空白；有界栈缓冲无需依赖业务的文本上限配置。
+        private static void SkipText(byte[] body, ref int at, int maxChars, int end, bool requiredId)
+        {
+            if (end - at < 4) throw new StorageFormatException();
+            uint size = Wire.U32(body, at);
+            at += 4;
+            if (size > maxChars * 3 || size > end - at) throw new StorageFormatException();
+            int count = ReadUtf8.GetCharCount(body, at, (int)size);
+            if (count > maxChars) throw new StorageFormatException();
+            if (requiredId)
+            {
+                if (count == 0) throw new StorageFormatException();
+                // 严格 UTF-8 校验已经完成，常见 ASCII 标识无需再次解码。
+                bool hasContent = false;
+                for (int j = at; j < at + size; j++)
+                {
+                    byte value = body[j];
+                    if (value < 128 && !char.IsWhiteSpace((char)value)) { hasContent = true; break; }
+                }
+                if (!hasContent)
+                {
+                    Span<char> chars = stackalloc char[128];
+                    try
+                    {
+                        ReadUtf8.GetChars(body.AsSpan(at, (int)size), chars);
+                        for (int j = 0; j < count; j++)
+                            if (!char.IsWhiteSpace(chars[j])) { hasContent = true; break; }
+                    }
+                    finally { chars.Clear(); }
+                    if (!hasContent) throw new StorageFormatException();
+                }
+            }
+            at += (int)size;
         }
 
         private static string ReadText(byte[] body, ref int at, int maxChars, int end)

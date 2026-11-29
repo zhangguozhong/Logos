@@ -15,6 +15,7 @@ namespace Logos.Storage
         }
         private ClearScope pendingClear, clearTargets;
         private int clearOwned;
+        private bool drainingLiveMapForClear;
         public ClearRequestResult RequestClear(ClearScope scope)
         {
             if (scope == null)
@@ -61,12 +62,27 @@ namespace Logos.Storage
             CheckWorker();
             clearDayCursor = 0;
             clearTargets = scope;
-            StopMapping();
+            // An unrelated clear can proceed with ordinary appends. Finish any pre-existing
+            // mapped ownership using its original binding, before stepping the cleanup epoch.
+            drainingLiveMapForClear = !scope.Contains(activeDay) && (mappedNormal || mappedError);
+            if (!drainingLiveMapForClear) StopMapping();
             InvalidateDiagnosticBudget();
             Volatile.Write(ref clearOwned, 1);
             auxiliaryBarrier?.CloseTargets(scope);
             PublishGate();
             if (scope.Contains(activeDay)) incidentInfoObserver?.InvalidateIncidentQuota();
+        }
+        private bool StepMappedBeforeClear(WorkerControlContext context)
+        {
+            if (!drainingLiveMapForClear) return false;
+            if (mappedError) ProcessSlot(error, true, context, BlockSealReason.None);
+            else if (mappedNormal) ProcessSlot(normal, false, context, BlockSealReason.None);
+            if (!mappedNormal && !mappedError)
+            {
+                drainingLiveMapForClear = false;
+                StopMapping();
+            }
+            return true;
         }
         public bool ClearOwnedMemory(long cleanupGeneration)
         {

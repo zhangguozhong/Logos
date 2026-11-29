@@ -275,15 +275,16 @@ namespace Logos
 #endif
         }
 
-        private void WaitForInput(int milliseconds)
+        private bool WaitForInput(int milliseconds)
         {
 #if LOGOS_WORKER_BENCHMARK
             if (idleSignalWithoutWork) Interlocked.Increment(ref emptyWakes);
             idleSignalWithoutWork = wake.WaitOne(milliseconds);
             Interlocked.Increment(ref idleWaits);
             if (idleSignalWithoutWork) Interlocked.Increment(ref signaledWaits);
+            return idleSignalWithoutWork;
 #else
-            wake.WaitOne(milliseconds);
+            return wake.WaitOne(milliseconds);
 #endif
         }
         // 仅供确定性竞态测试在空闲探测边界设置屏障；生产环境保持 null。
@@ -587,10 +588,12 @@ namespace Logos
                     return false;
                 if (now >= cooldownUntil && now - windowStart >= options.WorkerWindowTicks)
                 {
+                    if (deferRecoveryWindow) resumeDeferredRecovery = true;
+                    deferRecoveryWindow = false;
                     windowStart = now;
                     windowSpent = batchSpent = 0;
                 }
-                if (now >= cooldownUntil && windowSpent < options.WorkerWindowBudgetTicks && batchSpent < options.WorkerBudgetTicks)
+                if ((!deferRecoveryWindow || stop.Requested) && now >= cooldownUntil && windowSpent < options.WorkerWindowBudgetTicks && batchSpent < options.WorkerBudgetTicks)
                     return true;
                 if (!counted)
                 {

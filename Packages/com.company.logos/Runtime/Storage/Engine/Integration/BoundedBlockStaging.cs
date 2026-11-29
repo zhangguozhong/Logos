@@ -349,6 +349,13 @@ namespace Logos.Storage
             return true;
         }
 
+        // A startup pin still belongs to Core until its authenticated map marker is settled.
+        internal void ReleaseStartupScratch()
+        {
+            ledger.Clear();
+            ClearSlot();
+        }
+
         private void ClearSlot()
         {
             sealedLease?.Invalidate();

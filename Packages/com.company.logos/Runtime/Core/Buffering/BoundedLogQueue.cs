@@ -587,7 +587,7 @@ namespace Logos
             }
         }
         // 缓冲后端一次借用一个已提交队首。借用期间槽位仍占队列容量，直到 ResolvePin 确认移走或原位归还。
-        internal bool TryPinHead(LogClassMask classes, out HeadLease lease, out QueueTakeDecision decision, bool holdNewNormal = false, bool resolveStartup = false)
+        internal bool TryPinHead(LogClassMask classes, out HeadLease lease, out QueueTakeDecision decision, bool holdNewNormal = false, bool resolveStartup = false, LogClassMask earlyClasses = LogClassMask.None)
         {
             lease = default;
             decision = QueueTakeDecision.Empty;
@@ -614,8 +614,8 @@ namespace Logos
                 bool checkStartup = resolveStartup && Volatile.Read(ref startupQueued) != 0;
                 if (checkStartup)
                 {
-                    CheckStartupHead(normal, LogClassMask.Normal, ref classes, out normalFailure);
-                    CheckStartupHead(error, LogClassMask.ErrorFatal, ref classes, out errorFailure);
+                    CheckStartupHead(normal, LogClassMask.Normal, ref classes, earlyClasses, out normalFailure);
+                    CheckStartupHead(error, LogClassMask.ErrorFatal, ref classes, earlyClasses, out errorFailure);
                 }
                 if ((classes & LogClassMask.Normal) == 0)
                     normal = -1;
@@ -629,7 +629,7 @@ namespace Logos
                 AdmissionReason failure = index == error ? errorFailure : normalFailure;
                 // 临时借用副本绑定首日，回滚仍保留原队首；下次借用必须重新检查清理和日切。
                 var record = slot.Record;
-                if (checkStartup && !record.QuotaDayTag.HasValue && failure == AdmissionReason.Accepted)
+                if (checkStartup && startupSettlement != null && !record.QuotaDayTag.HasValue && failure == AdmissionReason.Accepted)
                     record = record.WithStartupDay(startupSettlement.Tag);
                 pinned = index;
                 lease = new HeadLease(this, index, slot.Lease, record, failure);
@@ -648,12 +648,12 @@ namespace Logos
             return level >= LogLevel.Error ? startupErrorFailure : startupNormalFailure;
         }
 
-        private void CheckStartupHead(int index, LogClassMask group, ref LogClassMask classes, out AdmissionReason failure)
+        private void CheckStartupHead(int index, LogClassMask group, ref LogClassMask classes, LogClassMask earlyClasses, out AdmissionReason failure)
         {
             failure = AdmissionReason.Accepted;
             if (index < 0 || slots[index].Record.QuotaDayTag.HasValue) return;
             if (startupSettlement == null)
-                classes &= ~group;
+                classes = (classes & ~group) | (earlyClasses & group);
             else
             {
                 failure = StartupRecordDecision(slots[index].Record.Level);
@@ -661,10 +661,17 @@ namespace Logos
                     classes |= group;
             }
         }
-        internal bool ResolvePin(HeadLease lease, bool remove, bool transferred = false)
+        private int lastRemovedIndex = -1;
+        private ulong lastRemovedLease;
+#if UNITY_EDITOR || !UNITY_5_3_OR_NEWER
+        internal Func<bool> RejectSettlementForTest;
+#endif
+        internal bool ResolvePin(HeadLease lease, bool remove, bool transferred = false, bool confirmPrevious = false)
         {
             lock (consumerGate)
             {
+                if (confirmPrevious && remove && ReferenceEquals(lease.Owner, this) && lease.Index == lastRemovedIndex && lease.Lease == lastRemovedLease)
+                    return true;
                 if (!ReferenceEquals(lease.Owner, this) || pinned < 0 || pinned != lease.Index || slots[pinned].Lease != lease.Lease)
                     return false;
                 if (remove)
@@ -678,9 +685,14 @@ namespace Logos
                     errorStreak = slot.Partition == 1 ? Math.Min(ErrorWeight, errorStreak + 1) : 0;
                     ResetSlot(ref part, ref slot);
                     part.Returned.Push(pinned);
+                    lastRemovedIndex = pinned;
+                    lastRemovedLease = lease.Lease;
                 }
                 // 回滚只解除借用；该记录始终位于分区头部。
                 pinned = -1;
+#if UNITY_EDITOR || !UNITY_5_3_OR_NEWER
+                if (remove && RejectSettlementForTest?.Invoke() == true) return false;
+#endif
                 return true;
             }
         }
