@@ -12,6 +12,8 @@ namespace Logos
         public const int MaxIdLength = 128;
         public const int MaxMessageLength = 8192;
         public const int MaxStackLength = 16384;
+        // 仅标识本次入队来源。显式 API 可以使用同一 SourceId，故不能按字符串判断。
+        internal bool IsUnitySidecar { get; }
         public LogLevel Level
         {
             get;
@@ -85,7 +87,7 @@ namespace Logos
         // 仅内部流水线使用延迟路径；不改变外部显式 ID 构造器的验证和异常时机。
         internal LogRecord(LogLevel level, string sourceId, string eventTypeId, string recordId, long sequence, DateTime utcTimestamp,
             long monotonicTimestamp, string message, string stack, LogContext context, bool messageTruncated, bool stackTruncated,
-            QuotaDayTag? quotaDayTag, bool deferRecordId, DiagnosticRecordMetadata diagnosticMetadata = null)
+            QuotaDayTag? quotaDayTag, bool deferRecordId, DiagnosticRecordMetadata diagnosticMetadata = null, bool unitySidecar = false)
         {
             if (level < LogLevel.Trace || level > LogLevel.Fatal)
                 throw new ArgumentOutOfRangeException(nameof(level));
@@ -112,6 +114,7 @@ namespace Logos
             Stack = BoundedText(stack, MaxStackLength, nameof(stack));
             diagnosticMetadata?.ValidateContainer(level, Context, identity);
             DiagnosticMetadata = diagnosticMetadata;
+            IsUnitySidecar = unitySidecar;
             Level = level;
             QuotaDayTag = quotaDayTag;
             Sequence = sequence;
@@ -125,7 +128,7 @@ namespace Logos
         internal LogRecord WithStartupDay(QuotaDayTag tag) =>
             new LogRecord(Level, SourceId, EventTypeId, recordPrefix ?? recordId, Sequence, UtcTimestamp,
                 MonotonicTimestamp, Message, Stack, Context, MessageTruncated, StackTruncated, tag,
-                recordPrefix != null, DiagnosticMetadata);
+                recordPrefix != null, DiagnosticMetadata, IsUnitySidecar);
 
         private static string BoundedText(string value, int limit, string name)
         {

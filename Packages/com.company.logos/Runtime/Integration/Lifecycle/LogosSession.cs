@@ -29,6 +29,7 @@ namespace Logos
         private readonly ILogBatchProcessor processor;
         private readonly ILogAppLifecycleReceiver lifecycleReceiver;
         private readonly int mainThreadId;
+        internal UnityErrorLogCollector UnityErrors { get; private set; }
         private bool detachRequested, disposed;
         // 旧访问接口仅在宿主首次采用 UpdateUser 前可推进匿名身份版本。
         private bool userUpdatesOwnVersion;
@@ -115,6 +116,8 @@ namespace Logos
                 return false;
             if (LogosLog.Bind(pipeline))
             {
+                if (initialOptions.CaptureUnityErrors)
+                    UnityErrors = new UnityErrorLogCollector(pipeline);
                 if (sessionStartMetadata != null && sessionStartObservation == null)
                     sessionStartObservation = pipeline.CaptureSessionStart();
                 return true;
@@ -187,7 +190,7 @@ namespace Logos
         }
         public bool TryUpdatePolicy(string instanceId, long generation, LogosSettings settings)
         {
-            if (!Matches(instanceId, generation) || settings == null || !settings.TryCreateSnapshot(mainThreadId, out _, out var policy))
+            if (!Matches(instanceId, generation) || settings == null || !settings.TryCreatePolicy(mainThreadId, initialOptions.CaptureUnityErrors, out var policy))
                 return false;
             pipeline.ReplacePolicy(policy);
             return true;
@@ -237,6 +240,7 @@ namespace Logos
         {
             if (!OnMainThread || budget < TimeSpan.Zero)
                 return false;
+            UnityErrors?.Uninstall();
             pipeline.RequestStop(dropPending ? WorkerStopMode.DropPending : WorkerStopMode.DrainUntilDeadline, budget);
             detachRequested = true;
             LogosLog.UnbindIfMatches(pipeline);
@@ -249,7 +253,7 @@ namespace Logos
             if (!OnMainThread || !detachRequested || IsSafeToUnload)
                 return State;
             // 等待已经进入流水线的显式调用归还资源，再公布可卸载状态。
-            if (pipeline.IsSafeToUnload && pipeline.TryDispose())
+            if ((UnityErrors == null || UnityErrors.IsDrained) && pipeline.IsSafeToUnload && pipeline.TryDispose())
                 Volatile.Write(ref disposed, true);
             return State;
         }

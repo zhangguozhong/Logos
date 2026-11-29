@@ -826,7 +826,8 @@ namespace Logos.Storage
                 budget - error,
                 (BigInteger)configured.MaxDirectoryBytes
                     < (BigInteger)global.FileLimit * configured.RetentionDays
-                        + StorageOptions.MetadataBudgetBytes
+                        + StorageOptions.MetadataBudgetBytes,
+                configured.EnableMappedSealedBuffer, configured.ReserveExplicitErrorTail
             );
         }
 

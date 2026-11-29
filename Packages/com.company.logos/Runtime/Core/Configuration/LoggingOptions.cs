@@ -158,6 +158,7 @@ namespace Logos
             set;
         }
         = CreateBudgets(6);
+        public bool CaptureUnityErrors { get; set; }
         public int MaximumConfiguredRecordBytes => checked(FixedRecordBytes + 2 * checked(MaxMessageChars + MaxStackChars));
         public int EffectiveRecordByteLimit => RecordByteLimit == 0 ? MaximumConfiguredRecordBytes : Math.Min(RecordByteLimit, MaximumConfiguredRecordBytes);
         // 条数桶负责每条记录的固定开销，速率字节桶仅对有界文本和诊断载荷计费。

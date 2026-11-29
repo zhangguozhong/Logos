@@ -33,6 +33,8 @@ namespace Logos.Storage
         }
         = 64 * 1024 * 1024;
 
+        public bool ReserveExplicitErrorTail { get; set; }
+
         public bool EnableMappedSealedBuffer { get; set; }
 
         public FrozenStorageOptions Freeze()
@@ -71,7 +73,7 @@ namespace Logos.Storage
                 directoryError,
                 directoryNormal,
                 (BigInteger)d < (BigInteger)f * r + MetadataBudgetBytes,
-                EnableMappedSealedBuffer
+                EnableMappedSealedBuffer, ReserveExplicitErrorTail
             );
         }
     }

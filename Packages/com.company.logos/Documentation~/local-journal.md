@@ -54,3 +54,5 @@ bool installed = LogosSdk.TryInitialize(
 | 异常重启或写入失败 | 等待后台恢复并检查健康状态。可验证的当天文件可按剩余额度续写；恢复受阻时保留现场，不自行截断文件或删除目录。 |
 
 入队后仍可能在写入或停止时丢失。存储快照的 `CommittedRecords` 统计已完成本地提交的记录，不承诺突然断电后的持久性或服务端已接收。通过 `owner.UnitySession` 关联用户和宿主状态；卸载前按帧轮询统一停止入口。[会话与安全卸载](Lifecycle.md) · [本地留存样例](../Samples~/LocalJournal/README.md) · [上传与回捞](transport.md)
+
+启用 Unity 错误采集时，可在初始化前设置 `StorageSettings.ReserveExplicitErrorTail = true`，从现有错误日额度中为显式 Error/Fatal 留出末段 10%。此选项默认关闭，队列或入口限流仍可能拒绝业务记录。首次在宿主验证此选项时建议关闭 mmap；历史恢复期间同时启用 mmap 早写与额度预留的组合仍待验收。

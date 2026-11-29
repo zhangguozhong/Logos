@@ -53,6 +53,11 @@ namespace Logos.Storage
                 if (aggregation != null && aggregation.Consume(prepared, now, freeze))
                     return true;
                 var slot = prepared.Descriptor.Level >= LogLevel.Error ? error : normal;
+                if (NeedsSourceBoundary(prepared.Descriptor))
+                {
+                    error.RequestSeal(BlockSealReason.Backpressure);
+                    return false;
+                }
                 if (slot.TryStagePrepared(prepared, encodingHeader, encodingKey, now) != StageResult.Staged)
                     return false;
                 if (!prepared.Token.IsSynthetic && prepared.Descriptor.Level >= LogLevel.Error && now >= nextErrorSeal)

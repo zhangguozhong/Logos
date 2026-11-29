@@ -26,3 +26,5 @@
 | `Stopping`、`Faulted`、`StaleGeneration` | 核对当前会话和生命周期，停止向已失效的实例提交。 |
 
 用 `LogosSession.GetHealthSnapshot()` 按等级和原因区分 `RejectedBeforeAccept` 与 `DroppedAfterAccept`。运行中计数可能跨越多个时刻；需要完整对账时在安全停止后读取。恢复和磁盘配额相关的拒绝见[本地留存](local-journal.md)。
+
+可选 Unity 错误采集将异常、Error、Assert 记为 Error，来源为 Unity，事件类型分别为 `unity.exception`、`unity.error`、`unity.assert`。旁路与业务共享错误队列和当日错误额度。[采集配置](getting-started.md#unity-错误采集)

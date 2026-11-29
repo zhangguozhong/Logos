@@ -232,7 +232,8 @@ namespace Logos.Storage
             if (staging.IsEmpty || staging.HasOutcome || context.IsCancellationRequested || context.DeadlineReached)
                 return false;
             long now = context.NowTicks;
-            if (!staging.IsSealed)
+            bool needsSeal = !staging.IsSealed;
+            if (needsSeal)
             {
                 if (forceReason == BlockSealReason.None)
                 {
@@ -243,17 +244,28 @@ namespace Logos.Storage
                     staging.RequestSeal(forceReason);
                 bool sealedBlock = staging.TrySeal(encodingHeader, encodingKey, Add(now, StorageRuntimeLimits.WriteWaitTicks), journal.WriteGeneration, out _);
                 if (!sealedBlock)
+                {
                     Publish(staging, AdmissionReason.EncodingFailed);
-                else
-                    PublishMapped(staging, isError);
-                return true;
+                    return true;
+                }
             }
+            // 封块后先验诊断预算，再允许映射发布。等待写令牌的后续控制步也复核，
+            // 因为另一槽可能已消耗会话预算。Publish 会结束此块，拒绝只计一次。
             if (staging.IsSynthetic && (diagnosticAttempts >= 256 || diagnosticAttemptBytes > 1024 * 1024 - staging.SealedLength
                 || !journal.CanAppendDiagnostic(isError, staging.SealedLength, activeDay, journal.WriteGeneration)))
             {
                 if (diagnosticBudgetRejections < long.MaxValue)
                     diagnosticBudgetRejections++;
                 Publish(staging, AdmissionReason.StorageLimit);
+                return true;
+            }
+            if (needsSeal)
+            {
+                if (reserveExplicitErrorTail && isError && staging.FirstIsSidecar
+                    && staging.SealedLength > SidecarRemainingBytes)
+                    Publish(staging, AdmissionReason.ErrorDailyLimit);
+                else
+                    PublishMapped(staging, isError);
                 return true;
             }
             var preflight = journal.PreflightOwnedAppend(isError, staging.SealedLength, activeDay, journal.WriteGeneration);

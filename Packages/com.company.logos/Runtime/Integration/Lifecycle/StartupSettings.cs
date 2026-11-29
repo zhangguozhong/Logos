@@ -5,7 +5,8 @@ namespace Logos
     {
         internal static bool Match(LoggingOptions initial, PolicySnapshot capture, LoggingOptions requested, PolicySnapshot otherCapture)
         {
-            if (capture.Enabled != otherCapture.Enabled || capture.MinimumLevel != otherCapture.MinimumLevel)
+            if (initial.CaptureUnityErrors != requested.CaptureUnityErrors || capture.UnityErrorScope != otherCapture.UnityErrorScope
+                || capture.Enabled != otherCapture.Enabled || capture.MinimumLevel != otherCapture.MinimumLevel)
                 return false;
             for (int i = 0; i < 4; i++)
             {

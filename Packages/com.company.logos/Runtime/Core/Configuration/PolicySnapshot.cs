@@ -5,6 +5,8 @@ namespace Logos
     {
         Unknown, Unity, Application, Plugin
     }
+    public enum UnityErrorCaptureScope { Disabled, ExceptionsOnly, AllErrors }
+
     internal readonly struct SourcePolicy
     {
         public bool Enabled
@@ -35,8 +37,17 @@ namespace Logos
         {
             get;
         }
-        public PolicySnapshot(bool enabled = true, LogLevel minimumLevel = LogLevel.Info, SourcePolicy[] sourceRules = null)
+        internal UnityErrorCaptureScope UnityErrorScope { get; }
+        internal bool AllowsUnitySidecarEvent(string eventTypeId) =>
+            UnityErrorScope == UnityErrorCaptureScope.AllErrors ||
+            (UnityErrorScope == UnityErrorCaptureScope.ExceptionsOnly && eventTypeId == "unity.exception");
+
+        public PolicySnapshot(bool enabled = true, LogLevel minimumLevel = LogLevel.Info, SourcePolicy[] sourceRules = null,
+            UnityErrorCaptureScope unityErrorScope = UnityErrorCaptureScope.Disabled)
         {
+            if (unityErrorScope < UnityErrorCaptureScope.Disabled || unityErrorScope > UnityErrorCaptureScope.AllErrors)
+                throw new ArgumentOutOfRangeException(nameof(unityErrorScope));
+            UnityErrorScope = unityErrorScope;
             if (minimumLevel < LogLevel.Trace || minimumLevel > LogLevel.Off)
                 throw new ArgumentOutOfRangeException(nameof(minimumLevel));
             if (sourceRules != null && sourceRules.Length != SourceCount)

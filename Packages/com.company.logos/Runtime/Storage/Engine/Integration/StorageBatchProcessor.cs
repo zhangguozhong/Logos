@@ -6,6 +6,25 @@ namespace Logos.Storage
     public sealed partial class StorageBatchProcessor : IStartupLogProcessor, IEarlyStartupProcessor, IIncidentInfoDurableProcessor, IClearMemoryBarrier, ILogAppLifecycleReceiver
     {
         private readonly JournalSession journal;
+        private readonly bool reserveExplicitErrorTail;
+
+        // 按恢复后的当日日额度与已提交块长度计算。保留量向上取整，占错误分区的十分之一。
+        private long SidecarRemainingBytes
+        {
+            get
+            {
+                long limit = encodingHeader.ErrorFatalReservedBytesPerDay;
+                long reserve = limit / 10 + (limit % 10 == 0 ? 0 : 1);
+                return limit - reserve - journal.ErrorBytes;
+            }
+        }
+        private bool NeedsSourceBoundary(LogRecord record)
+        {
+            // 单 worker、单错误槽。本槽存续期间没有另一错误槽可以推进已用字节。
+            // 因此只要还能放下任意最大块，整块按一次实写长度计费就不会侵占预留。
+            return reserveExplicitErrorTail && record.Level >= LogLevel.Error && !error.IsEmpty
+                && error.FirstIsSidecar != record.IsUnitySidecar && SidecarRemainingBytes < StorageRuntimeLimits.MaxWireBlockBytes;
+        }
         private readonly StorageIoMeasurements io;
         private readonly IStorageKeyProvider keys;
         private readonly IJournalTimeAuthority authority;
@@ -73,6 +92,7 @@ namespace Logos.Storage
                 throw new ArgumentNullException(nameof(storageOptions));
             if (directory == null)
                 throw new ArgumentNullException(nameof(directory));
+            reserveExplicitErrorTail = storageOptions.ReserveExplicitErrorTail;
             mappedRequested = storageOptions.EnableMappedSealedBuffer;
             this.keys = keys ?? throw new ArgumentNullException(nameof(keys));
             this.authority = authority ?? new ConservativeJournalTimeAuthority();
@@ -86,7 +106,7 @@ namespace Logos.Storage
                     if (loggingOptions.Diagnostics.AggregationEnabled || loggingOptions.Diagnostics.IncidentEnabled)
                         prepared = new PreparedRecordSlot();
                     if (loggingOptions.Diagnostics.AggregationEnabled)
-                        aggregation = new BoundedRepeatAggregation(loggingOptions.EffectiveRecordByteLimit, loggingOptions.ConsecutiveUnityInfo);
+                        aggregation = new BoundedRepeatAggregation(loggingOptions.EffectiveRecordByteLimit, loggingOptions.ConsecutiveUnityInfo, reserveExplicitErrorTail);
                     if (loggingOptions.Diagnostics.IncidentEnabled)
                         incident = new BoundedIncidentContext(loggingOptions.EffectiveRecordByteLimit);
                 }
@@ -147,6 +167,14 @@ namespace Logos.Storage
                 || (transitioning && transitionExpired) || (prepared == null ? !staging.CanStage : !prepared.IsEmpty || HasReadyDiagnostic(context.NowTicks)) || !ClassCanReceive(isError))
             {
                 staging.RequestSeal(BlockSealReason.Backpressure);
+                WakeAt(context.NowTicks);
+                return Pause(TransferPauseReason.Backpressure);
+            }
+            if (reserveExplicitErrorTail && record.IsUnitySidecar && SidecarRemainingBytes < BlockCodec.MinPhysicalWireBlockBytes)
+                return Failed(AdmissionReason.ErrorDailyLimit);
+            if (NeedsSourceBoundary(record))
+            {
+                error.RequestSeal(BlockSealReason.Backpressure);
                 WakeAt(context.NowTicks);
                 return Pause(TransferPauseReason.Backpressure);
             }

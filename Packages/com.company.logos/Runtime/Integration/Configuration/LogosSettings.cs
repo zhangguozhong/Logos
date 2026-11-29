@@ -7,6 +7,10 @@ namespace Logos
     [CreateAssetMenu(menuName = "Logos/Settings", fileName = "LogosSettings")]
     public sealed class LogosSettings : ScriptableObject
     {
+        [SerializeField] private bool captureUnityErrors;
+        [SerializeField] private UnityErrorCaptureScope unityErrorScope = UnityErrorCaptureScope.ExceptionsOnly;
+        [SerializeField] private int unityErrorCountCapacity = 6, unityErrorByteCapacity = 16 * 1024;
+        [SerializeField] private int unityErrorCountsPerSecond = 2, unityErrorBytesPerSecond = 4 * 1024;
         [SerializeField] private bool enabled = true;
         [SerializeField] private bool diagnosticsEnabled, diagnosticAggregationEnabled, diagnosticIncidentEnabled, diagnosticBudgetEnabled;
         // 旧资产的该值仍影响普通通道的 Warn 预留，保留序列化兼容。
@@ -24,6 +28,68 @@ namespace Logos
         [SerializeField] private int workerBudgetMilliseconds = 2, workerWindowMilliseconds = 100, workerWindowBudgetMilliseconds = 10;
         [SerializeField] private int normalCountCapacity = 100, normalByteCapacity = 64 * 1024, normalCountsPerSecond = 80, normalBytesPerSecond = 48 * 1024;
         [SerializeField] private int errorCountCapacity = 20, errorByteCapacity = 64 * 1024, errorCountsPerSecond = 20, errorBytesPerSecond = 16 * 1024;
+        /// <summary>启动时是否安装 Unity 错误监听器。修改后须重新初始化会话。</summary>
+        public bool CaptureUnityErrors
+        {
+            get => captureUnityErrors;
+            set => captureUnityErrors = value;
+        }
+
+        /// <summary>已订阅会话的过滤档位。主线程调用 TryUpdatePolicy 后生效。</summary>
+        public UnityErrorCaptureScope UnityErrorScope
+        {
+            get => unityErrorScope;
+            set => unityErrorScope = value;
+        }
+
+        /// <summary>Unity 错误来源的突发条数容量，下次初始化生效。</summary>
+        public int UnityErrorCountCapacity
+        {
+            get => unityErrorCountCapacity;
+            set => unityErrorCountCapacity = value;
+        }
+
+        /// <summary>Unity 错误来源的突发字节容量，下次初始化生效，实际容量至少容纳一条最大合法载荷。</summary>
+        public int UnityErrorByteCapacity
+        {
+            get => unityErrorByteCapacity;
+            set => unityErrorByteCapacity = value;
+        }
+
+        /// <summary>Unity 错误来源每秒补充的条数，下次初始化生效。</summary>
+        public int UnityErrorCountsPerSecond
+        {
+            get => unityErrorCountsPerSecond;
+            set => unityErrorCountsPerSecond = value;
+        }
+
+        /// <summary>Unity 错误来源每秒补充的字节数，下次初始化生效。</summary>
+        public int UnityErrorBytesPerSecond
+        {
+            get => unityErrorBytesPerSecond;
+            set => unityErrorBytesPerSecond = value;
+        }
+
+        private PolicySnapshot CreatePolicy(bool subscribed) =>
+            new PolicySnapshot(enabled, (LogLevel)minimumLevel, unityErrorScope:
+                subscribed ? unityErrorScope : UnityErrorCaptureScope.Disabled);
+
+        internal bool TryCreatePolicy(int mainThreadId, bool subscribed, out PolicySnapshot policy)
+        {
+            policy = null;
+            if (Thread.CurrentThread.ManagedThreadId != mainThreadId)
+                return false;
+            try
+            {
+                policy = CreatePolicy(subscribed);
+                return true;
+            }
+            catch (ArgumentOutOfRangeException)
+            {
+                return false;
+            }
+        }
+
         // 固定来源和等级子桶保留 LoggingOptions 的开发默认值。
         // Unity 资产只能在所属主线程读取。启动前将字段转换为托管配置和策略快照，后台工作不再访问这个资产。
         internal bool TryCreateSnapshot(int mainThreadId, out LoggingOptions options, out PolicySnapshot policy)
@@ -58,7 +124,14 @@ namespace Logos
                     NormalRate = new RateBudget(normalCountCapacity, normalByteCapacity, normalCountsPerSecond, normalBytesPerSecond),
                     ErrorRate = new RateBudget(errorCountCapacity, errorByteCapacity, errorCountsPerSecond, errorBytesPerSecond)
                 };
-                var rules = new PolicySnapshot(enabled, (LogLevel)minimumLevel);
+                values.CaptureUnityErrors = captureUnityErrors;
+                if (captureUnityErrors)
+                {
+                    int payloadLimit = LoggingOptions.RatePayloadBytes(values.EffectiveRecordByteLimit);
+                    values.SourceErrorBudgets[(int)LogSource.Unity] = new RateBudget(unityErrorCountCapacity,
+                        Math.Max(payloadLimit, unityErrorByteCapacity), unityErrorCountsPerSecond, unityErrorBytesPerSecond);
+                }
+                var rules = CreatePolicy(captureUnityErrors);
                 options = values.Freeze();
                 policy = rules;
                 return true;

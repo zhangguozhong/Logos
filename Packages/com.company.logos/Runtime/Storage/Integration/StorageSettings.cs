@@ -12,6 +12,13 @@ namespace Logos.Storage
         [SerializeField] private int retentionDays = 7;
         [SerializeField] private long maxDirectoryBytes = 64 * 1024 * 1024;
         [SerializeField] private bool enableMappedSealedBuffer;
+        [SerializeField] private bool reserveExplicitErrorTail;
+
+        public bool ReserveExplicitErrorTail
+        {
+            get => reserveExplicitErrorTail;
+            set => reserveExplicitErrorTail = value;
+        }
 
         public bool EnableMappedSealedBuffer
         {
@@ -52,6 +59,7 @@ namespace Logos.Storage
                     ErrorFatalReservedBytesPerDay = errorFatalReservedBytesPerDay,
                     RetentionDays = retentionDays,
                     MaxDirectoryBytes = maxDirectoryBytes,
+                    ReserveExplicitErrorTail = reserveExplicitErrorTail,
                     EnableMappedSealedBuffer = enableMappedSealedBuffer
                 }.Freeze();
                 return true;

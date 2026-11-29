@@ -196,11 +196,13 @@ namespace Logos
                 }
             }
         }
-        internal AdmissionResult TryAccept(LogLevel level, LogSource source, string message, string stack, string eventTypeId = null, long? expectedGeneration = null, DiagnosticRecordMetadata diagnosticMetadata = null, bool diagnosticCall = false, bool keyInfo = false, bool automaticInfo = false, LogContext capturedContext = null)
-            => TryAcceptCore(level, source, message, stack, eventTypeId, expectedGeneration, diagnosticMetadata, diagnosticCall, keyInfo, automaticInfo, null, capturedContext: capturedContext);
+        internal PolicySnapshot CurrentPolicySnapshot => policy.Snapshot;
+
+        internal AdmissionResult TryAccept(LogLevel level, LogSource source, string message, string stack, string eventTypeId = null, long? expectedGeneration = null, DiagnosticRecordMetadata diagnosticMetadata = null, bool diagnosticCall = false, bool keyInfo = false, bool automaticInfo = false, LogContext capturedContext = null, bool unitySidecar = false)
+            => TryAcceptCore(level, source, message, stack, eventTypeId, expectedGeneration, diagnosticMetadata, diagnosticCall, keyInfo, automaticInfo, null, capturedContext: capturedContext, unitySidecar: unitySidecar);
 
         private AdmissionResult TryAcceptCore(LogLevel level, LogSource source, string message, string stack, string eventTypeId,
-            long? expectedGeneration, DiagnosticRecordMetadata diagnosticMetadata, bool diagnosticCall, bool keyInfo, bool automaticInfo, RepeatSlot summary, bool terminal = false, LogContext capturedContext = null, SessionStartObservation sessionStart = null)
+            long? expectedGeneration, DiagnosticRecordMetadata diagnosticMetadata, bool diagnosticCall, bool keyInfo, bool automaticInfo, RepeatSlot summary, bool terminal = false, LogContext capturedContext = null, SessionStartObservation sessionStart = null, bool unitySidecar = false)
         {
             // 全部外部观测共用序号。任何拒绝或争用都会留下间隔，内部摘要不占号。
             bool externalRun = repeatSlots != null && options.ConsecutiveUnityInfo && summary == null;
@@ -249,6 +251,8 @@ namespace Logos
                 DiagnosticBudgetSnapshot budgetView = Volatile.Read(ref diagnosticBudget);
                 PolicySnapshot policyView = policy.Snapshot;
                 LogContext contextView = capturedContext ?? controlView.Context;
+                if (unitySidecar && !policyView.AllowsUnitySidecarEvent(eventTypeId))
+                    return result = new AdmissionResult(AdmissionReason.Filtered);
                 PolicyDecision decision = policy.Evaluate(policyView, level, source);
                 if (decision != PolicyDecision.Allow)
                     return result = new AdmissionResult(decision == PolicyDecision.Filtered ? AdmissionReason.Filtered : AdmissionReason.InvalidInput);
@@ -337,7 +341,7 @@ namespace Logos
                 var utc = recovered == 0 || !options.LegacyRepeatSummaryForBenchmark ? (sessionStart?.Utc ?? DateTime.UtcNow) : repeatSlot.FirstUtc;
                 var record = new LogRecord(level, SourceName(source), eventTypeId, recordPrefix, number, recovered == 0 ? utc : repeatSlot.FirstUtc,
                     recovered == 0 ? timestamp : repeatSlot.PendingTicks,
-                    boundedMessage, boundedStack, contextView, messageTruncated, stackTruncated, token.QuotaDayTag, true, diagnosticMetadata);
+                    boundedMessage, boundedStack, contextView, messageTruncated, stackTruncated, token.QuotaDayTag, true, diagnosticMetadata, unitySidecar);
                 bool retiringTail = summary != null && capturedContext != null && !terminal;
                 QueueDecision commit = queue.TryCommit(token, record, out quotaReason, terminal,
                     retiringTail ? summary.FirstQueueSlot : -1, retiringTail ? summary.FirstSequence : 0);

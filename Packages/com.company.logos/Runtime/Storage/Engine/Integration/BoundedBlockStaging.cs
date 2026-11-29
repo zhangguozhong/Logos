@@ -41,6 +41,7 @@ namespace Logos.Storage
         }
 
         internal int Count => ledger.Count;
+        internal bool FirstIsSidecar { get; private set; }
         internal int DirectCount => ledger.DirectCount;
         internal bool IsSynthetic
         {
@@ -141,7 +142,10 @@ namespace Logos.Storage
                 if (!ledger.TryAdd(record.Sequence, record.Level, written))
                     throw new InvalidOperationException("Ownership ledger changed during staging.");
                 if (state == SlotState.Empty)
+                {
+                    FirstIsSidecar = record.IsUnitySidecar;
                     firstRecordTicks = nowTicks;
+                }
                 plainLength = offset + written;
                 Wire.Put16(slot, 0, (ushort)(record.DiagnosticMetadata != null || (offset > 4 && Wire.U16(slot, 0) == 2) ? 2 : 1));
                 Wire.Put16(slot, 2, (ushort)ledger.Count);
@@ -300,7 +304,10 @@ namespace Logos.Storage
             if (!ledger.TryAdd(record.Sequence, record.Level, prepared.Length, prepared.Token))
                 throw new InvalidOperationException("Prepared ledger changed.");
             if (state == SlotState.Empty)
+            {
+                FirstIsSidecar = record.IsUnitySidecar;
                 firstRecordTicks = now;
+            }
             plainLength = offset + prepared.Length;
             Wire.Put16(slot, 0, (ushort)(record.DiagnosticMetadata != null || (offset > 4 && Wire.U16(slot, 0) == 2) ? 2 : 1));
             Wire.Put16(slot, 2, (ushort)ledger.Count);

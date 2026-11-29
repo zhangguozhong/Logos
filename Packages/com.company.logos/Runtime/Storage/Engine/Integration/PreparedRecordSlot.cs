@@ -72,7 +72,7 @@ namespace Logos.Storage
             Length = length;
             Descriptor = new LogRecord(record.Level, record.SourceId, record.EventTypeId, record.RecordId,
                 record.Sequence, record.UtcTimestamp, record.MonotonicTimestamp, "", "", record.Context,
-                record.MessageTruncated, record.StackTruncated, record.QuotaDayTag, false, record.DiagnosticMetadata);
+                record.MessageTruncated, record.StackTruncated, record.QuotaDayTag, false, record.DiagnosticMetadata, record.IsUnitySidecar);
             if (!synthetic)
                 // 签名从已编码的脱敏数据中截取，避免在背压重试时再次接触输入原文或第二次调用脱敏器。
                 BuildSignature();

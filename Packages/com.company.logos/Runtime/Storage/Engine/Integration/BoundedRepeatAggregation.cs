@@ -36,10 +36,11 @@ namespace Logos.Storage
         // 包括所有身份字符串、引用对象、描述符、样本及临时摘要元数据的保守上界。
         internal int WorkspaceBytes => BucketCount * (2048 + 24576);
         private readonly int coreLimit;
-        private readonly bool consecutiveUnityInfo;
-        internal BoundedRepeatAggregation(int coreLimit, bool consecutiveUnityInfo = false)
+        private readonly bool consecutiveUnityInfo, separateSidecar;
+        internal BoundedRepeatAggregation(int coreLimit, bool consecutiveUnityInfo = false, bool separateSidecar = false)
         {
             this.coreLimit = coreLimit;
+            this.separateSidecar = separateSidecar;
             this.consecutiveUnityInfo = consecutiveUnityInfo;
         }
         internal bool IsEmpty
@@ -76,7 +77,7 @@ namespace Logos.Storage
                         vacant = i;
                     continue;
                 }
-                if (!SameScope(b.First, record) || b.First.SourceId != record.SourceId || b.First.EventTypeId != record.EventTypeId || b.Frozen || b.Terminal.Sequence != 0 || b.SignatureLength != prepared.SignatureLength)
+                if (!SameScope(b.First, record) || (separateSidecar && b.First.IsUnitySidecar != record.IsUnitySidecar) || b.First.SourceId != record.SourceId || b.First.EventTypeId != record.EventTypeId || b.Frozen || b.Terminal.Sequence != 0 || b.SignatureLength != prepared.SignatureLength)
                     continue;
                 bool equal = true;
                 for (int j = 0; j < b.SignatureLength; j++)
@@ -192,7 +193,7 @@ namespace Logos.Storage
             var member = b.Members[0];
             return new LogRecord(first.Level, first.SourceId, first.EventTypeId, DiagnosticRecordMetadata.NewSyntheticId(),
                 member.Sequence, member.UtcTimestamp, first.MonotonicTimestamp, "", "", first.Context, false, false,
-                first.QuotaDayTag, false, Metadata(b, b.Count));
+                first.QuotaDayTag, false, Metadata(b, b.Count), first.IsUnitySidecar);
         }
         internal bool Peek(out LogStorageOutcome outcome)
         {

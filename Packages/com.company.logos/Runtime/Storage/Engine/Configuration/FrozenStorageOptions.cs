@@ -35,6 +35,7 @@ namespace Logos.Storage
             get;
         }
 
+        public bool ReserveExplicitErrorTail { get; }
         public bool EnableMappedSealedBuffer { get; }
 
         internal FrozenStorageOptions(
@@ -45,7 +46,7 @@ namespace Logos.Storage
             long errors,
             long normal,
             bool risk,
-            bool enableMappedSealedBuffer = false
+            bool enableMappedSealedBuffer = false, bool reserveExplicitErrorTail = false
         )
         {
             MaxDailyFileBytes = f;
@@ -56,6 +57,7 @@ namespace Logos.Storage
             DirectoryNormalBytes = normal;
             MayStopBeforeRetentionWindow = risk;
             EnableMappedSealedBuffer = enableMappedSealedBuffer;
+            ReserveExplicitErrorTail = reserveExplicitErrorTail;
         }
     }
 }
