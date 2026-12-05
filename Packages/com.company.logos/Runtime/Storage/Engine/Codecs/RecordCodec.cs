@@ -96,6 +96,8 @@ namespace Logos.Storage
             }
             // UTF-8 每个 UTF-16 单元最多三个字节，脱敏器也不能扩长。六个标识均在构造时限长。
             // 上界能放下时直接编码；小切片和接近协议上限的记录仍按原规则检查，失败前不触碰目标区。
+            string idText = record.GetIdForEncoding(out bool appendSequence);
+            int digits = appendSequence ? DecimalDigits(record.Sequence) : 0;
             int diagnosticBytes = DiagnosticSize(record.DiagnosticMetadata);
             int upperBound = 72 + diagnosticBytes + 3 * (3 * LogRecord.MaxIdLength + 3 * LogContext.MaxIdLength
                 + record.Message.Length + record.Stack.Length);
@@ -105,7 +107,7 @@ namespace Logos.Storage
                     72
                     + WriteUtf8.GetByteCount(record.SourceId)
                     + WriteUtf8.GetByteCount(record.EventTypeId)
-                    + WriteUtf8.GetByteCount(record.RecordId)
+                    + WriteUtf8.GetByteCount(idText) + digits
                     + ((historical || alreadySanitized) ? WriteUtf8.GetByteCount(record.Message) : 3 * record.Message.Length)
                     + ((historical || alreadySanitized) ? WriteUtf8.GetByteCount(record.Stack) : 3 * record.Stack.Length)
                     + WriteUtf8.GetByteCount(record.Context.AppSessionId)
@@ -139,7 +141,10 @@ namespace Logos.Storage
                 at += 8;
                 WriteText(record.SourceId, destination, ref at, LegacyTransferForBenchmark);
                 WriteText(record.EventTypeId, destination, ref at, LegacyTransferForBenchmark);
-                WriteText(record.RecordId, destination, ref at, LegacyTransferForBenchmark);
+                if (appendSequence)
+                    WriteAutomaticId(idText, record.Sequence, digits, destination, ref at);
+                else
+                    WriteText(idText, destination, ref at, LegacyTransferForBenchmark);
                 if (historical || alreadySanitized)
                 {
                     WriteText(record.Message, destination, ref at, LegacyTransferForBenchmark);
@@ -203,6 +208,32 @@ namespace Logos.Storage
             }
             Array.Clear(sanitized, 0, n);
             return true;
+        }
+
+        private static int DecimalDigits(long value)
+        {
+            int digits = 1;
+            while (value >= 10)
+            {
+                value /= 10;
+                digits++;
+            }
+            return digits;
+        }
+
+        // 序号由 LogRecord 保证非负。前缀沿用同一个 UTF-8 编码器，十进制后缀直接填入目标切片。
+        private static void WriteAutomaticId(string prefix, long sequence, int digits, byte[] destination, ref int at)
+        {
+            int prefixBytes = WriteUtf8.GetBytes(prefix, 0, prefix.Length, destination, at + 4);
+            int length = prefixBytes + digits;
+            Wire.Put32(destination, at, (uint)length);
+            at += 4 + length;
+            int cursor = at;
+            do
+            {
+                destination[--cursor] = (byte)('0' + sequence % 10);
+                sequence /= 10;
+            } while (sequence != 0);
         }
 
         // 容量已由调用方校验。先写 UTF-8 正文，再用编码器返回值回填长度，避免字段被再次扫描。

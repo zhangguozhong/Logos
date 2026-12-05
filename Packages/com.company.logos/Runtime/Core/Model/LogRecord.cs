@@ -32,7 +32,7 @@ namespace Logos
         }
         private string recordId;
         private readonly string recordPrefix;
-        // 公开读取仍返回稳定标识。流水线只保存会话前缀和序号，首次编码或访问时才格式化。
+        // 公开读取仍返回稳定标识。流水线只保存会话前缀和序号，首次读取公开属性时才生成字符串。
         public string RecordId
         {
             get
@@ -43,6 +43,13 @@ namespace Logos
                 value = recordPrefix + Sequence.ToString(CultureInfo.InvariantCulture);
                 return Interlocked.CompareExchange(ref recordId, value, null) ?? value;
             }
+        }
+        // 编码器只读一次缓存。并发读取公开属性时，两种表示对应完全相同的 ID。
+        internal string GetIdForEncoding(out bool appendSequence)
+        {
+            string value = Volatile.Read(ref recordId);
+            appendSequence = value == null;
+            return value ?? recordPrefix;
         }
         public long Sequence
         {
