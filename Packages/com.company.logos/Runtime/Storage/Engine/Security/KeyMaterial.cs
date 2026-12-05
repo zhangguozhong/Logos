@@ -10,7 +10,7 @@ namespace Logos.Storage
         private readonly byte[] enc,
             mac;
         private bool disposed;
-        // Pin the keyed state to the lifetime of this exact material. A key ID may be reused after rotation.
+        // 认证器随本份密钥材料一同释放，允许轮换后的密钥继续使用同一标识。
         private IncrementalHash authenticator;
         private readonly byte[] materialFingerprint = new byte[32];
         private bool fingerprintReady;
@@ -57,7 +57,7 @@ namespace Logos.Storage
             return (byte[])mac.Clone();
         }
 
-        // Always authenticate all supplied bytes. Serialize access when the same key is shared by codecs.
+        // 每次重新认证全部输入字节；多个编解码器共享密钥时，串行使用认证器。
         internal void Authenticate(Span<byte> tag, byte[] domain, ArraySegment<byte> first,
             ArraySegment<byte> second = default, ArraySegment<byte> third = default)
         {
