@@ -3,7 +3,7 @@ using System.Threading;
 namespace Logos.Storage
 {
     /// <summary>单工作线程的有界存储所有者。构造仅分配；所有 I/O 都属于 Step。</summary>
-    public sealed partial class StorageBatchProcessor : IStartupLogProcessor, IEarlyStartupProcessor, IIncidentInfoDurableProcessor, IClearMemoryBarrier, ILogAppLifecycleReceiver
+    public sealed partial class StorageBatchProcessor : IScopedLogRecordProcessor, IStartupLogProcessor, IEarlyStartupProcessor, IIncidentInfoDurableProcessor, IClearMemoryBarrier, ILogAppLifecycleReceiver
     {
         private readonly JournalSession journal;
         private readonly bool reserveExplicitErrorTail;
@@ -18,7 +18,7 @@ namespace Logos.Storage
                 return limit - reserve - journal.ErrorBytes;
             }
         }
-        private bool NeedsSourceBoundary(LogRecord record)
+        private bool NeedsSourceBoundary(ILogRecordView record)
         {
             // 单 worker、单错误槽。本槽存续期间没有另一错误槽可以推进已用字节。
             // 因此只要还能放下任意最大块，整块按一次实写长度计费就不会侵占预留。
@@ -146,17 +146,22 @@ namespace Logos.Storage
         public BatchProcessResult ProcessBatch(LogBatchView batch, BatchProcessingContext context)
             => throw new NotSupportedException("Use the buffered Core worker ownership protocol.");
         public BatchTransferResult TransferBatch(LogBatchView batch, WorkerControlContext context)
+            => TransferRecord(batch.Count == 1 ? batch[0] : null, batch.Count, context);
+
+        BatchTransferResult IScopedLogRecordProcessor.TransferBorrowed(ILogRecordView record, WorkerControlContext context)
+            => TransferRecord(record, 1, context);
+
+        private BatchTransferResult TransferRecord(ILogRecordView record, int count, WorkerControlContext context)
         {
             CheckWorker();
             if (context.IsCancellationRequested)
                 return Pause(TransferPauseReason.Cancel);
             if (context.DeadlineReached)
                 return Pause(TransferPauseReason.Budget);
-            if (batch.Count != 1)
-                throw new ArgumentException("The storage protocol transfers one pinned head.", nameof(batch));
+            if (count != 1)
+                throw new ArgumentException("The storage protocol transfers one pinned head.", "batch");
             lastNow = context.NowTicks;
             DiagnosticControlBoundaryChanged();
-            LogRecord record = batch[0];
             if (mappedRequested && record != null && !record.QuotaDayTag.HasValue && earlyHeader != null)
                 return TryTransferEarly(record, context);
             if (record == null || !record.QuotaDayTag.HasValue || record.QuotaDayTag.Value.DayId != activeDay)

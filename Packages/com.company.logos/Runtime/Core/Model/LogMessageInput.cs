@@ -5,16 +5,18 @@ namespace Logos
     // 仅在同步准入期间借用调用者的字符。返回调用者前必须完成向队列自有内存的复制。
     internal readonly ref struct LogMessageInput
     {
-        private readonly ReadOnlySpan<char> head, tail;
+        private readonly ReadOnlySpan<char> input;
+        private readonly string prefix, suffix;
+        private ReadOnlySpan<char> Head => numberChars == 0 ? input : prefix.AsSpan();
         private readonly long number;
         private readonly int numberChars;
         internal bool Provided { get; }
-        internal int Length => (int)Math.Min(int.MaxValue, (long)head.Length + numberChars + tail.Length);
+        internal int Length => (int)Math.Min(int.MaxValue, (long)Head.Length + numberChars + (suffix?.Length ?? 0));
 
         internal LogMessageInput(ReadOnlySpan<char> text)
         {
-            head = text;
-            tail = default;
+            input = text;
+            prefix = suffix = null;
             number = 0;
             numberChars = 0;
             Provided = true;
@@ -22,8 +24,9 @@ namespace Logos
 
         internal LogMessageInput(string prefix, long value, string suffix)
         {
-            head = prefix.AsSpan();
-            tail = suffix.AsSpan();
+            input = default;
+            this.prefix = prefix;
+            this.suffix = suffix;
             number = value;
             ulong magnitude = Magnitude(value);
             int digits = value < 0 ? 2 : 1;
@@ -36,10 +39,11 @@ namespace Logos
 
         private char BoundaryChar(int index)
         {
+            var head = Head;
             if (index < head.Length) return head[index];
             index -= head.Length;
             // 数字和负号均为 ASCII；这里仅供代理对判断使用。
-            return index < numberChars ? '0' : tail[index - numberChars];
+            return index < numberChars ? '0' : suffix[index - numberChars];
         }
 
         internal int BoundedLength(int limit, out bool truncated)
@@ -51,6 +55,7 @@ namespace Logos
 
         internal void CopyTo(Span<char> destination)
         {
+            var head = Head;
             int first = Math.Min(destination.Length, head.Length);
             head.Slice(0, first).CopyTo(destination);
             destination = destination.Slice(first);
@@ -67,32 +72,23 @@ namespace Logos
             int count = Math.Min(destination.Length, numberChars);
             digits.Slice(0, count).CopyTo(destination);
             destination = destination.Slice(count);
-            tail.Slice(0, destination.Length).CopyTo(destination);
+            suffix.AsSpan(0, destination.Length).CopyTo(destination);
         }
 
         // 对可保留记录的外部处理器和超出短缓冲的正文提供独立的不可变字符串。
         internal string Materialize(int length)
         {
             if (length == 0) return string.Empty;
-            if (length <= head.Length) return new string(head.Slice(0, length));
-            if (length <= ShortLogText.Capacity)
-            {
-                Span<char> local = stackalloc char[ShortLogText.Capacity];
-                CopyTo(local.Slice(0, length));
-                return new string(local.Slice(0, length));
-            }
-            // ref struct 不得逃逸；超长的分段正文在这里使用有界临时区并立即清理。
-            char[] scratch = System.Buffers.ArrayPool<char>.Shared.Rent(length);
-            try
-            {
-                CopyTo(scratch.AsSpan(0, length));
-                return new string(scratch, 0, length);
-            }
-            finally
-            {
-                Array.Clear(scratch, 0, length);
-                System.Buffers.ArrayPool<char>.Shared.Return(scratch);
-            }
+            if (length <= Head.Length) return new string(Head.Slice(0, length));
+            // 非借用路径直接填充最终字符串。状态是值类型，回调不捕获闭包。
+            return string.Create(length, (prefix, number, suffix), FillString);
+        }
+
+        private static readonly System.Buffers.SpanAction<char, (string, long, string)> FillString = Fill;
+
+        private static void Fill(Span<char> output, (string, long, string) parts)
+        {
+            new LogMessageInput(parts.Item1, parts.Item2, parts.Item3).CopyTo(output);
         }
     }
 

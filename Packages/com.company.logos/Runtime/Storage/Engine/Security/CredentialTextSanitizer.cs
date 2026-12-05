@@ -10,16 +10,26 @@ namespace Logos.Storage
 
         public bool TrySanitize(string input, char[] output, int capacity, out int written)
         {
+            if (input == null)
+            {
+                written = 0;
+                return false;
+            }
+            return TrySanitize(input.AsSpan(), output, capacity, out written);
+        }
+
+        // 借用的短消息和不可变字符串遵循相同的脱敏规则。
+        internal bool TrySanitize(ReadOnlySpan<char> input, char[] output, int capacity, out int written)
+        {
             written = 0;
             if (
-                input == null
-                || output == null
+                output == null
                 || capacity < 0
                 || capacity > output.Length
                 || input.Length > capacity
             )
                 return false;
-            input.CopyTo(0, output, 0, input.Length);
+            input.CopyTo(output.AsSpan());
             int matches = 0;
             for (int i = 0; i < input.Length; i++)
             {
@@ -29,14 +39,7 @@ namespace Logos.Storage
                 {
                     if (
                         i + key.Length > input.Length
-                        || string.Compare(
-                            input,
-                            i,
-                            key,
-                            0,
-                            key.Length,
-                            StringComparison.OrdinalIgnoreCase
-                        ) != 0
+                        || !input.Slice(i, key.Length).Equals(key.AsSpan(), StringComparison.OrdinalIgnoreCase)
                     )
                         continue;
                     int value = i + key.Length;

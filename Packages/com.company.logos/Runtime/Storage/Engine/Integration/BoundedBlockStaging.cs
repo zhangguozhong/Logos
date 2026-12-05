@@ -77,7 +77,7 @@ namespace Logos.Storage
             return true;
         }
 
-        internal StageResult TryStage(LogRecord record, VerifiedFileHeader header, KeyMaterial key, long nowTicks, out RecordEncodeFailure failure)
+        internal StageResult TryStage(ILogRecordView record, VerifiedFileHeader header, KeyMaterial key, long nowTicks, out RecordEncodeFailure failure)
         {
             Check();
             failure = RecordEncodeFailure.None;
@@ -104,7 +104,7 @@ namespace Logos.Storage
             bool transferred = false;
             try
             {
-                if (!records.TryEncode(record, slot, offset, StorageRuntimeLimits.MaxPlainBlockBytes - offset, out int written, out failure))
+                if (!records.TryEncodeView(record, slot, offset, StorageRuntimeLimits.MaxPlainBlockBytes - offset, out int written, out failure))
                 {
                     if (failure == RecordEncodeFailure.DestinationTooSmall)
                     {
@@ -131,7 +131,7 @@ namespace Logos.Storage
                 }
                 if (metadata == null)
                 {
-                    metadata = blocks.CreateBlockMetadata(header, key, record);
+                    metadata = blocks.CreateStagedMetadata(header, key, record);
                 }
                 else if (!blocks.TryIncludeStagedRecord(metadata, record))
                 {
@@ -294,7 +294,7 @@ namespace Logos.Storage
                 return StageResult.Backpressure;
             }
             if (metadata == null)
-                metadata = blocks.CreateBlockMetadata(header, key, record);
+                metadata = blocks.CreateStagedMetadata(header, key, record);
             else if (!blocks.TryIncludeStagedRecord(metadata, record))
             {
                 RequestSeal(BlockSealReason.IdentityBoundary);

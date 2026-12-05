@@ -64,6 +64,26 @@ namespace Logos
         public static AdmissionResult Trace(string message, string eventTypeId = null) => TryLog(LogLevel.Trace, message, eventTypeId: eventTypeId);
         public static AdmissionResult Debug(string message, string eventTypeId = null) => TryLog(LogLevel.Debug, message, eventTypeId: eventTypeId);
         public static AdmissionResult Info(string message, string eventTypeId = null) => TryLog(LogLevel.Info, message, eventTypeId: eventTypeId);
+        /// <summary>同步借用已格式化的字符，仅在预留成功后复制到日志系统。调用者可传入栈上字符区。</summary>
+        public static AdmissionResult Info(ReadOnlySpan<char> message, string eventTypeId = null)
+            => TryInfo(new LogMessageInput(message), eventTypeId);
+
+        /// <summary>按不变十进制输出有符号整数。准入前按实际长度计费，不创建插值字符串。</summary>
+        public static AdmissionResult Info(string prefix, long value, string suffix, string eventTypeId = null)
+            => TryInfo(new LogMessageInput(prefix, value, suffix), eventTypeId);
+
+        private static AdmissionResult TryInfo(LogMessageInput input, string eventTypeId)
+        {
+            try
+            {
+                var pipeline = Volatile.Read(ref bound);
+                return pipeline == null ? new AdmissionResult(AdmissionReason.Stopping) : pipeline.TryAcceptInfo(input, eventTypeId);
+            }
+            catch (Exception)
+            {
+                return new AdmissionResult(AdmissionReason.ConstructionFailed);
+            }
+        }
         public static AdmissionResult Warn(string message, string eventTypeId = null) => TryLog(LogLevel.Warn, message, eventTypeId: eventTypeId);
         public static AdmissionResult Error(string message, string eventTypeId = null) => TryLog(LogLevel.Error, message, eventTypeId: eventTypeId);
         public static AdmissionResult Fatal(string message, string eventTypeId = null) => TryLog(LogLevel.Fatal, message, eventTypeId: eventTypeId);

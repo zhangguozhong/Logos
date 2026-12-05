@@ -79,13 +79,15 @@ namespace Logos.Storage
             VerifiedFileHeader header,
             KeyMaterial key,
             LogRecord record
-        )
+        ) => CreateStagedMetadata(header, key, record);
+
+        internal BlockMetadata CreateStagedMetadata(VerifiedFileHeader header, KeyMaterial key, ILogRecordView record)
         {
             using var access = buffers.Enter();
             return CreateBlockMetadataWhileHeld(header, key, record);
         }
 
-        private BlockMetadata CreateBlockMetadataWhileHeld(VerifiedFileHeader header, KeyMaterial key, LogRecord record)
+        private BlockMetadata CreateBlockMetadataWhileHeld(VerifiedFileHeader header, KeyMaterial key, ILogRecordView record)
         {
             Check();
             CheckFile(header, key);
@@ -136,7 +138,7 @@ namespace Logos.Storage
             return TryIncludeRecordWhileHeld(metadata, record);
         }
 
-        private bool TryIncludeRecordWhileHeld(BlockMetadata metadata, LogRecord record)
+        private bool TryIncludeRecordWhileHeld(BlockMetadata metadata, ILogRecordView record)
         {
             Check();
             if (
@@ -165,16 +167,20 @@ namespace Logos.Storage
         }
 
         // 仅供独占暂存槽使用，首条已验证并生成指纹。同一不可变快照只需推进块统计。
-        internal bool TryIncludeStagedRecord(BlockMetadata metadata, LogRecord record)
+        internal bool TryIncludeStagedRecord(BlockMetadata metadata, ILogRecordView record)
         {
-            if (!ReferenceEquals(metadata.Context, record.Context)) return TryIncludeRecord(metadata, record);
+            if (!ReferenceEquals(metadata.Context, record.Context))
+            {
+                using (buffers.Enter())
+                    return TryIncludeRecordWhileHeld(metadata, record);
+            }
             Check();
             if (metadata.RecordCount >= 256 || metadata.IsErrorClass != (record.Level >= LogLevel.Error)) return false;
             IncludeBounds(metadata, record);
             return true;
         }
 
-        private static void IncludeBounds(BlockMetadata metadata, LogRecord record)
+        private static void IncludeBounds(BlockMetadata metadata, ILogRecordView record)
         {
             metadata.RecordCount++;
             metadata.MinimumUtcTicks = Math.Min(

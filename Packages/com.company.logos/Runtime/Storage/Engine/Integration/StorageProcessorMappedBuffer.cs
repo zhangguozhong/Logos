@@ -56,7 +56,7 @@ namespace Logos.Storage
             return true;
         }
 
-        private BatchTransferResult TryTransferEarly(LogRecord record, WorkerControlContext context)
+        private BatchTransferResult TryTransferEarly(ILogRecordView record, WorkerControlContext context)
         {
             bool isError = record.Level >= LogLevel.Error;
             var group = isError ? LogClassMask.ErrorFatal : LogClassMask.Normal;
@@ -123,7 +123,7 @@ namespace Logos.Storage
             return Pause(TransferPauseReason.Backpressure);
         }
 
-        private void RegisterEarlyPublication(int slot, LogRecord record, int bytes)
+        private void RegisterEarlyPublication(int slot, ILogRecordView record, int bytes)
         {
             earlyTurnTaken = true;
             earlyOwners[slot] = new EarlyOwner { Owned = true, Level = record.Level, Sequence = record.Sequence };

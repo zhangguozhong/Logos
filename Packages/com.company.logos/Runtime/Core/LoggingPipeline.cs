@@ -201,8 +201,12 @@ namespace Logos
         internal AdmissionResult TryAccept(LogLevel level, LogSource source, string message, string stack, string eventTypeId = null, long? expectedGeneration = null, DiagnosticRecordMetadata diagnosticMetadata = null, bool diagnosticCall = false, bool keyInfo = false, bool automaticInfo = false, LogContext capturedContext = null, bool unitySidecar = false)
             => TryAcceptCore(level, source, message, stack, eventTypeId, expectedGeneration, diagnosticMetadata, diagnosticCall, keyInfo, automaticInfo, null, capturedContext: capturedContext, unitySidecar: unitySidecar);
 
+        internal AdmissionResult TryAcceptInfo(LogMessageInput input, string eventTypeId)
+            => TryAcceptCore(LogLevel.Info, LogSource.Application, null, null, eventTypeId,
+                Generation, null, false, false, false, null, messageInput: input);
+
         private AdmissionResult TryAcceptCore(LogLevel level, LogSource source, string message, string stack, string eventTypeId,
-            long? expectedGeneration, DiagnosticRecordMetadata diagnosticMetadata, bool diagnosticCall, bool keyInfo, bool automaticInfo, RepeatSlot summary, bool terminal = false, LogContext capturedContext = null, SessionStartObservation sessionStart = null, bool unitySidecar = false)
+            long? expectedGeneration, DiagnosticRecordMetadata diagnosticMetadata, bool diagnosticCall, bool keyInfo, bool automaticInfo, RepeatSlot summary, bool terminal = false, LogContext capturedContext = null, SessionStartObservation sessionStart = null, bool unitySidecar = false, LogMessageInput messageInput = default)
         {
             // 全部外部观测共用序号。任何拒绝或争用都会留下间隔，内部摘要不占号。
             bool externalRun = repeatSlots != null && options.ConsecutiveUnityInfo && summary == null;
@@ -272,7 +276,8 @@ namespace Logos
                     ? !summary.SameScope(controlView, quotaTag)
                     : summary.Origin.PolicyRevision != controlView.PolicyRevision || !Nullable.Equals(summary.Tag, quotaTag)))
                     return result = new AdmissionResult(AdmissionReason.StaleGeneration);
-                int memoryBytes = policy.EstimateRecordBytes(options, summary != null ? repeatSummaryChars : message?.Length ?? 0, stack?.Length ?? 0, diagnosticMetadata);
+                int messageLength = messageInput.Provided ? messageInput.Length : message?.Length ?? 0;
+                int memoryBytes = policy.EstimateRecordBytes(options, summary != null ? repeatSummaryChars : messageLength, stack?.Length ?? 0, diagnosticMetadata);
                 if (memoryBytes > options.EffectiveRecordByteLimit)
                     return result = new AdmissionResult(AdmissionReason.RecordTooLarge);
                 if (options.Diagnostics.Enabled && options.Diagnostics.BudgetEnabled && !AcceptDiagnosticBudget(controlView, budgetView, quotaTag, level, source, eventTypeId, memoryBytes, diagnosticCall))
@@ -331,7 +336,22 @@ namespace Logos
                         return result = new AdmissionResult(AdmissionReason.StaleQuotaDay);
                     message = FormatRepeatSummary(summary);
                 }
-                string boundedMessage = BoundedCopy(message, options.MaxMessageChars, out bool messageTruncated);
+                bool messageTruncated;
+                object boundedMessage;
+                if (messageInput.Provided)
+                {
+                    int length = messageInput.BoundedLength(options.MaxMessageChars, out messageTruncated);
+                    var buffer = length <= ShortLogText.Capacity ? queue.GetTextBuffer(token) : null;
+                    if (buffer != null)
+                    {
+                        messageInput.CopyTo(buffer.BeginWrite(length));
+                        boundedMessage = buffer;
+                    }
+                    else
+                        boundedMessage = messageInput.Materialize(length);
+                }
+                else
+                    boundedMessage = BoundedCopy(message, options.MaxMessageChars, out messageTruncated);
                 string boundedStack = BoundedCopy(stack, options.MaxStackChars, out bool stackTruncated);
                 long timestamp = sessionStart?.Ticks ?? clock.TimestampTicks;
                 // 在预留和有界复制之后、提交之前赋值。提交失败可能留下编号间隙。

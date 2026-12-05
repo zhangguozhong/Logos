@@ -65,11 +65,15 @@ namespace Logos.Storage
         )
         => TryEncodeCore(record, destination, offset, capacity, out written, out failure, false);
 
-        internal bool TryEncodeSanitized(LogRecord record, byte[] destination, int offset, int capacity,
+        internal bool TryEncodeView(ILogRecordView record, byte[] destination, int offset, int capacity,
+            out int written, out RecordEncodeFailure failure)
+            => TryEncodeCore(record, destination, offset, capacity, out written, out failure, false);
+
+        internal bool TryEncodeSanitized(ILogRecordView record, byte[] destination, int offset, int capacity,
             out int written, out RecordEncodeFailure failure)
             => TryEncodeCore(record, destination, offset, capacity, out written, out failure, true);
 
-        private bool TryEncodeCore(LogRecord record, byte[] destination, int offset, int capacity,
+        private bool TryEncodeCore(ILogRecordView record, byte[] destination, int offset, int capacity,
             out int written, out RecordEncodeFailure failure, bool alreadySanitized)
         {
             if (disposed)
@@ -86,9 +90,9 @@ namespace Logos.Storage
             )
                 throw new ArgumentException("Invalid destination slice.");
             if (
-                record.Message.Length > maxMessage
+                record.MessageLength > maxMessage
                 || record.Stack.Length > maxStack
-                || RecordMemoryCost.Of(record) > coreByteLimit
+                || RecordMemoryCost.Estimate(record.MessageLength, record.Stack.Length, record.DiagnosticMetadata) > coreByteLimit
             )
             {
                 failure = RecordEncodeFailure.RecordTooLarge;
@@ -100,7 +104,7 @@ namespace Logos.Storage
             int digits = appendSequence ? DecimalDigits(record.Sequence) : 0;
             int diagnosticBytes = DiagnosticSize(record.DiagnosticMetadata);
             int upperBound = 72 + diagnosticBytes + 3 * (3 * LogRecord.MaxIdLength + 3 * LogContext.MaxIdLength
-                + record.Message.Length + record.Stack.Length);
+                + record.MessageLength + record.Stack.Length);
             if (ExactPreflightForBenchmark || upperBound > capacity || upperBound > 65532)
             {
                 int required =
@@ -108,7 +112,7 @@ namespace Logos.Storage
                     + WriteUtf8.GetByteCount(record.SourceId)
                     + WriteUtf8.GetByteCount(record.EventTypeId)
                     + WriteUtf8.GetByteCount(idText) + digits
-                    + ((historical || alreadySanitized) ? WriteUtf8.GetByteCount(record.Message) : 3 * record.Message.Length)
+                    + ((historical || alreadySanitized) ? WriteUtf8.GetByteCount(record.MessageSpan) : 3 * record.MessageLength)
                     + ((historical || alreadySanitized) ? WriteUtf8.GetByteCount(record.Stack) : 3 * record.Stack.Length)
                     + WriteUtf8.GetByteCount(record.Context.AppSessionId)
                     + WriteUtf8.GetByteCount(record.Context.UnityInstanceId)
@@ -147,11 +151,18 @@ namespace Logos.Storage
                     WriteText(idText, destination, ref at, LegacyTransferForBenchmark);
                 if (historical || alreadySanitized)
                 {
-                    WriteText(record.Message, destination, ref at, LegacyTransferForBenchmark);
+                    if (record.HasBorrowedText)
+                    {
+                        int n = WriteUtf8.GetBytes(record.MessageSpan, destination.AsSpan(at + 4));
+                        Wire.Put32(destination, at, (uint)n);
+                        at += 4 + n;
+                    }
+                    else
+                        WriteText(record.Message, destination, ref at, LegacyTransferForBenchmark);
                     WriteText(record.Stack, destination, ref at, LegacyTransferForBenchmark);
                 }
                 else if (
-                    !WriteSanitized(record.Message, destination, ref at)
+                    !WriteSanitized(null, destination, ref at, record)
                     || !WriteSanitized(record.Stack, destination, ref at)
                 )
                 {
@@ -175,16 +186,26 @@ namespace Logos.Storage
         }
 
         // 先把文本交给脱敏器，再把允许写出的字符编码到目标区间；脱敏失败会使整条记录编码失败。
-        private bool WriteSanitized(string input, byte[] destination, ref int at)
+        private bool WriteSanitized(string input, byte[] destination, ref int at, ILogRecordView messageRecord = null)
         {
             int n;
             try
             {
-                if (
-                    !sanitizer.TrySanitize(input, sanitized, input.Length, out n)
-                    || n < 0
-                    || n > input.Length
-                )
+                bool ok;
+                int length;
+                if (messageRecord != null && messageRecord.HasBorrowedText && sanitizer is CredentialTextSanitizer builtin)
+                {
+                    var text = messageRecord.MessageSpan;
+                    length = text.Length;
+                    ok = builtin.TrySanitize(text, sanitized, length, out n);
+                }
+                else
+                {
+                    input = messageRecord == null ? input : messageRecord.Message;
+                    length = input.Length;
+                    ok = sanitizer.TrySanitize(input, sanitized, length, out n);
+                }
+                if (!ok || n < 0 || n > length)
                     return false;
             }
             catch (Exception)
