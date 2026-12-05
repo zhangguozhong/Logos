@@ -13,17 +13,17 @@ namespace Logos.Storage
             internal readonly DiagnosticRecordReference[] Members = new DiagnosticRecordReference[MemberLimit];
             internal int SignatureLength, Count;
             internal long Generation, Deadline;
-            internal LogRecord First;
+            internal readonly BorrowedLogRecord First = new BorrowedLogRecord();
             internal string Sample;
             internal DiagnosticRecordReference SummaryTarget;
             internal bool Frozen, FirstCommitted, FirstResolved, SummaryOwned;
             internal LogStorageOutcome Terminal;
-            internal bool Active => First != null;
+            internal bool Active => SignatureLength != 0;
             internal void Clear()
             {
                 Array.Clear(Signature, 0, Signature.Length);
                 Array.Clear(Members, 0, Members.Length);
-                First = null;
+                First.ClearBorrowedFields();
                 Sample = null;
                 SummaryTarget = null;
                 SignatureLength = Count = 0;
@@ -98,7 +98,7 @@ namespace Logos.Storage
                 string previous = b.Sample;
                 // 完整签名相等，已脱敏的消息字节和截断后的样本也相等。
                 if (previous == null)
-                    b.Sample = prepared.ReadSample();
+                    b.Sample = prepared.Sample;
                 if (!CanSummarize(b, b.Count + 1))
                 {
                     b.Members[b.Count] = null;
@@ -116,7 +116,8 @@ namespace Logos.Storage
                 return false;
             var target = Buckets[vacant];
             target.Generation++;
-            target.First = record;
+            // prepared 在下一条输入到达时会复用；桶独占首条快照直到结算。
+            record.CopyStorageDescriptorTo(target.First);
             target.SignatureLength = prepared.SignatureLength;
             Buffer.BlockCopy(prepared.Signature, 0, target.Signature, 0, target.SignatureLength);
             target.Deadline = now > long.MaxValue - LifetimeTicks ? long.MaxValue : now + LifetimeTicks;
@@ -150,9 +151,9 @@ namespace Logos.Storage
             return new DiagnosticRecordMetadata(DiagnosticRecordKind.RepeatSummary, source?.OperationId, source?.ResultCode,
                 source?.DurationTicks ?? 0, members, Reference(bucket.First, DiagnosticReferenceOutcome.Committed), members[count - 1], bucket.Sample);
         }
-        internal static DiagnosticRecordReference Reference(LogRecord record, DiagnosticReferenceOutcome outcome)
+        internal static DiagnosticRecordReference Reference(ILogRecordView record, DiagnosticReferenceOutcome outcome)
             => new DiagnosticRecordReference(record.RecordId, record.Sequence, record.UtcTimestamp, record.Context, record.Level, outcome);
-        private static bool SameScope(LogRecord a, LogRecord b) => a.QuotaDayTag?.DayId == b.QuotaDayTag?.DayId
+        private static bool SameScope(ILogRecordView a, ILogRecordView b) => a.QuotaDayTag?.DayId == b.QuotaDayTag?.DayId
             && BoundedIncidentContext.SameContext(a.Context, b.Context);
         internal void Freeze()
         {

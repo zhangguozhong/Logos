@@ -52,7 +52,7 @@ namespace Logos.Storage
             && a.DiagnosticUserId == b.DiagnosticUserId && Equals(a.Device, b.Device)
             && a.AppSessionId == b.AppSessionId && a.UnityInstanceId == b.UnityInstanceId
             && a.UnityVisitId == b.UnityVisitId && a.IdentityContextVersion == b.IdentityContextVersion;
-        internal void Observe(LogRecord record, long now, bool budgetAvailable)
+        internal void Observe(ILogRecordView record, long now, bool budgetAvailable)
         {
             if (record.DiagnosticMetadata?.IsSynthetic == true || !record.QuotaDayTag.HasValue)
                 return;
