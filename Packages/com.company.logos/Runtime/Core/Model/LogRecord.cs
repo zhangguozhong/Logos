@@ -131,11 +131,17 @@ namespace Logos
             StackTruncated = stackTruncated;
         }
 
-        // 仅在启动暂存队首首次移交时绑定配额；复用原文、身份、时间和序号，保留延迟 ID。
-        internal LogRecord WithStartupDay(QuotaDayTag tag) =>
-            new LogRecord(Level, SourceId, EventTypeId, recordPrefix ?? recordId, Sequence, UtcTimestamp,
-                MonotonicTimestamp, Message, Stack, Context, MessageTruncated, StackTruncated, tag,
-                recordPrefix != null, DiagnosticMetadata, IsUnitySidecar);
+        internal LogRecord WithStartupDay(QuotaDayTag tag) => Copy(Message, Stack, tag);
+
+        internal LogRecord CopyStorageDescriptor() => Copy(string.Empty, string.Empty, QuotaDayTag);
+
+        private LogRecord Copy(string message, string stack, QuotaDayTag? tag)
+        {
+            string identity = GetIdForEncoding(out bool deferred);
+            return new LogRecord(Level, SourceId, EventTypeId, identity, Sequence, UtcTimestamp,
+                MonotonicTimestamp, message, stack, Context, MessageTruncated, StackTruncated, tag,
+                deferred, DiagnosticMetadata, IsUnitySidecar);
+        }
 
         private static string BoundedText(string value, int limit, string name)
         {

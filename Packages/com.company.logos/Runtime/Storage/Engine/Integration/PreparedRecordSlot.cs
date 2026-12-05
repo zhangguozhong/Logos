@@ -42,10 +42,15 @@ namespace Logos.Storage
             get;
             private set;
         }
-        internal string Sample
+        private int sampleOffset, sampleByteLength;
+        internal string ReadSample()
         {
-            get;
-            private set;
+            sampleDecoder.Reset();
+            sampleDecoder.Convert(Bytes, sampleOffset, sampleByteLength, sampleChars, 0, sampleChars.Length,
+                false, out _, out int used, out _);
+            string sample = new string(sampleChars, 0, used);
+            Array.Clear(sampleChars, 0, used);
+            return sample;
         }
         internal StorageOwnershipToken Token;
         internal bool Classified;
@@ -70,9 +75,7 @@ namespace Logos.Storage
                 return false;
             }
             Length = length;
-            Descriptor = new LogRecord(record.Level, record.SourceId, record.EventTypeId, record.RecordId,
-                record.Sequence, record.UtcTimestamp, record.MonotonicTimestamp, "", "", record.Context,
-                record.MessageTruncated, record.StackTruncated, record.QuotaDayTag, false, record.DiagnosticMetadata, record.IsUnitySidecar);
+            Descriptor = record.CopyStorageDescriptor();
             if (!synthetic)
                 // 签名从已编码的脱敏数据中截取，避免在背压重试时再次接触输入原文或第二次调用脱敏器。
                 BuildSignature();
@@ -97,10 +100,8 @@ namespace Logos.Storage
                 SignatureLength = 0;
                 return;
             }
-            sampleDecoder.Reset();
-            sampleDecoder.Convert(Bytes, text + 4, messageLength, sampleChars, 0, sampleChars.Length, false, out _, out int used, out _);
-            Sample = new string(sampleChars, 0, used);
-            Array.Clear(sampleChars, 0, sampleChars.Length);
+            sampleOffset = text + 4;
+            sampleByteLength = messageLength;
             Signature[0] = Bytes[4];
             Signature[1] = Bytes[5];
             Wire.Put64(Signature, 2, Descriptor.Context.IdentityContextVersion);
@@ -140,7 +141,7 @@ namespace Logos.Storage
             Array.Clear(sampleChars, 0, sampleChars.Length);
             sampleDecoder.Reset();
             Descriptor = null;
-            Sample = null;
+            sampleOffset = sampleByteLength = 0;
             Length = SignatureLength = 0;
             Token = default;
             Classified = false;

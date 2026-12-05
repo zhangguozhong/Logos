@@ -96,7 +96,9 @@ namespace Logos.Storage
                     return false;
                 b.Members[b.Count] = member;
                 string previous = b.Sample;
-                b.Sample = prepared.Sample;
+                // 完整签名相等，已脱敏的消息字节和截断后的样本也相等。
+                if (previous == null)
+                    b.Sample = prepared.ReadSample();
                 if (!CanSummarize(b, b.Count + 1))
                 {
                     b.Members[b.Count] = null;
