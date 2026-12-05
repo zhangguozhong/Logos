@@ -2,6 +2,11 @@ using System;
 using System.Threading;
 namespace Logos
 {
+    internal enum TextBufferDecision
+    {
+        NotRequested, BorrowedShort, BorrowedMedium, NoRecord, Full, HighWater, Contention, TooLong, Disabled
+    }
+
     internal enum QueueTakeDecision
     {
         InvalidInput, Empty, ContentionRejected, Taken
@@ -251,6 +256,7 @@ namespace Logos
         private struct Slot
         {
             public SlotState State;
+            public sbyte MediumSlot;
             public int Next, Bytes, Partition;
             public ulong Lease;
             public ILogRecordView Record;
@@ -321,6 +327,101 @@ namespace Logos
             internal ShortLogText Text;
         }
 
+        // 位图低 16 位发布空闲权。高水位标志与空闲位共用一个 CAS 字，
+        // 归还方在发布时若撞上驱逐，必须重新检查标志并解除引用，不能漏掉迟到的归还。
+        private sealed class MediumTextPool
+        {
+            internal const int Count = 16;
+            internal const int Budget = 128 + 1152 * Count;
+            private const int All = (1 << Count) - 1;
+            private const int EvictionBit = 1 << Count;
+            private readonly ShortLogText[] slots = new ShortLogText[Count];
+            private readonly long[] ownerLease = new long[Count];
+            private int state = All;
+
+            internal int FreeMask => Volatile.Read(ref state) & All;
+            internal bool Evicted => (Volatile.Read(ref state) & EvictionBit) != 0;
+
+            internal MediumTextPool()
+            {
+                for (int i = 0; i < Count; i++) slots[i] = new ShortLogText(ShortLogText.MediumCapacity);
+            }
+
+            // 仅生产者持 gate 调用。一次 Exchange 摘走空闲位，正在消费的槽继续独占。
+            internal void UpdateWatermark(long occupied, int capacity, int auxiliaryBytes)
+            {
+                if (occupied + auxiliaryBytes > capacity && !Evicted)
+                {
+                    int idle = Interlocked.Exchange(ref state, EvictionBit) & All;
+                    for (int i = 0; i < Count; i++)
+                        if ((idle & (1 << i)) != 0) slots[i] = null;
+                    Publish(idle);
+                }
+                else if (Evicted && occupied <= (capacity - auxiliaryBytes) / 2)
+                {
+                    int old;
+                    do { old = Volatile.Read(ref state); }
+                    while (Interlocked.CompareExchange(ref state, old & All, old) != old);
+                }
+            }
+
+            private void Publish(int bits)
+            {
+                int old;
+                do { old = Volatile.Read(ref state); }
+                while (Interlocked.CompareExchange(ref state, old | bits, old) != old);
+            }
+
+            internal ShortLogText TryBorrow(ulong lease, bool canRebuild, out sbyte mid, out TextBufferDecision reason)
+            {
+                mid = -1;
+                int mask = Volatile.Read(ref state);
+                if ((mask & EvictionBit) != 0) { reason = TextBufferDecision.HighWater; return null; }
+                if (mask == 0) { reason = TextBufferDecision.Full; return null; }
+                int bit = mask & -mask;
+                if (Interlocked.CompareExchange(ref state, mask ^ bit, mask) != mask)
+                {
+                    reason = TextBufferDecision.Contention;
+                    return null;
+                }
+                int index = 0;
+                for (int at = bit; at > 1; at >>= 1) index++;
+                var text = slots[index];
+                if (text == null)
+                {
+                    if (!canRebuild)
+                    {
+                        Publish(bit);
+                        reason = TextBufferDecision.HighWater;
+                        return null;
+                    }
+                    try { slots[index] = text = new ShortLogText(ShortLogText.MediumCapacity); }
+                    catch { Publish(bit); throw; }
+                }
+                Interlocked.Exchange(ref ownerLease[index], unchecked((long)lease));
+                mid = (sbyte)index;
+                reason = TextBufferDecision.BorrowedMedium;
+                return text;
+            }
+
+            // 租约检验必须早于清除字符，重复归还不得碰触新正文。
+            internal bool Return(int mid, ulong lease)
+            {
+                long expected = unchecked((long)lease);
+                if (expected == 0 || Interlocked.CompareExchange(ref ownerLease[mid], 0, expected) != expected)
+                    return false;
+                slots[mid].Clear();
+                int old;
+                do
+                {
+                    old = Volatile.Read(ref state);
+                    if ((old & EvictionBit) != 0) slots[mid] = null;
+                }
+                while (Interlocked.CompareExchange(ref state, old | (1 << mid), old) != old);
+                return true;
+            }
+        }
+
         private struct Partition
         {
             public readonly IndexRing Published, Returned, BufferedReturned;
@@ -329,13 +430,16 @@ namespace Logos
             public bool HasBuffer(int index) => (uint)(index - start) < (buffers?.Length ?? 0) + spareCount;
             private RecordBuffer[] spareBuffers;
             private readonly int spareBytes, spareCount;
+            internal readonly MediumTextPool Medium;
+            private readonly int auxiliaryBytes;
 
-            public RecordBuffer AcquireBuffer(int index, int estimate)
+
+            public RecordBuffer AcquireBuffer(int index, long occupied)
             {
                 // 辅助缓存完全由分区当前空余字节出资；让出整张表为常数时间。
                 // 已借出的记录由 token 或队首独立持有，仍按原记录估算收费。
-                long occupied = (long)Volatile.Read(ref Bytes) + estimate;
-                if (spareBuffers != null && occupied + spareBytes > ByteCapacity)
+                Medium?.UpdateWatermark(occupied, ByteCapacity, auxiliaryBytes);
+                if (spareBuffers != null && occupied + auxiliaryBytes > ByteCapacity)
                     spareBuffers = null;
 
                 int local = index - start;
@@ -346,13 +450,15 @@ namespace Logos
                 // 高水位后仅在半空时恢复，避免临界点来回抖动。每次仅补建自己借用的一格。
                 if (spareBuffers == null)
                 {
-                    if (occupied > (ByteCapacity - spareBytes) / 2) return default;
+                    if (occupied > (ByteCapacity - auxiliaryBytes) / 2) return default;
                     spareBuffers = new RecordBuffer[spareCount];
                 }
                 ref RecordBuffer cell = ref spareBuffers[extra];
                 if (cell.Record == null) cell = CreateBuffer();
                 return cell;
             }
+
+            internal bool CanRebuildMedium(long occupied) => occupied <= (ByteCapacity - auxiliaryBytes) / 2;
 
             private static RecordBuffer CreateBuffer() =>
                 new RecordBuffer { Record = new BorrowedLogRecord(), Text = new ShortLogText() };
@@ -369,7 +475,7 @@ namespace Logos
             public int Head => Published.Head;
             public int Free, Count, Bytes, PeakCount, PeakBytes;
             public readonly int ByteCapacity;
-            public Partition(int start, int count, int bytes, int configuredCount, int recordLimit, bool borrowRecords)
+            public Partition(int start, int count, int bytes, int configuredCount, int recordLimit, bool borrowRecords, bool normal)
             {
                 this.start = start;
                 // 每条记录至少占 2048 字节；不可达的槽位与两组索引每项至少节省 32/40 字节。
@@ -378,9 +484,12 @@ namespace Logos
                 // 256 字节覆盖数组和环头；512 字节覆盖记录、短文本、char[128]、引用、索引和对齐。
                 int bufferedCount = borrowRecords ? (int)Math.Min(count, Math.Max(0L, slack - 256) / 512) : 0;
                 buffers = AllocateBuffers(bufferedCount);
-                spareCount = borrowRecords ? Math.Min(256, Math.Min(count - bufferedCount, Math.Max(0, bytes / 4 - 128) / 512)) : 0;
+                Medium = normal && borrowRecords && bytes >= 256 * 1024 ? new MediumTextPool() : null;
+                int mediumBytes = Medium != null ? MediumTextPool.Budget : 0;
+                spareCount = borrowRecords ? Math.Min(256, Math.Min(count - bufferedCount, Math.Max(0, bytes / 4 - mediumBytes - 128) / 512)) : 0;
                 spareBuffers = AllocateBuffers(spareCount);
                 spareBytes = spareCount == 0 ? 0 : 128 + 512 * spareCount;
+                auxiliaryBytes = spareBytes + mediumBytes;
                 Free = start;
                 Published = new IndexRing(count);
                 int reusable = bufferedCount + spareCount;
@@ -409,8 +518,8 @@ namespace Logos
             int errorCapacity = borrowRecords ? Math.Min(frozen.ErrorQueueCount, frozen.ErrorQueueBytes / LoggingOptions.FixedRecordBytes) : frozen.ErrorQueueCount;
             slots = new Slot[normalCapacity + errorCapacity];
             partitions = new[] {
-                new Partition(0, normalCapacity, normalBytes, normalSlots, recordLimit, borrowRecords),
-                new Partition(normalCapacity, errorCapacity, frozen.ErrorQueueBytes, frozen.ErrorQueueCount, recordLimit, borrowRecords)
+                new Partition(0, normalCapacity, normalBytes, normalSlots, recordLimit, borrowRecords, true),
+                new Partition(normalCapacity, errorCapacity, frozen.ErrorQueueBytes, frozen.ErrorQueueCount, recordLimit, borrowRecords, false)
             };
             BorrowsRecords = borrowRecords;
             for (int i = 0; i < slots.Length; i++)
@@ -418,10 +527,13 @@ namespace Logos
                 int partition = i < normalCapacity ? 0 : 1;
                 int end = partition == 0 ? normalCapacity : slots.Length;
                 slots[i].Partition = partition;
+                slots[i].MediumSlot = -1;
                 slots[i].Next = i + 1 < end ? i + 1 : -1;
             }
         }
         internal bool BorrowsRecords { get; }
+        private readonly long[] textBufferCounts = new long[(int)TextBufferDecision.Disabled + 1];
+        internal long GetTextBufferCount(TextBufferDecision decision) => Interlocked.Read(ref textBufferCounts[(int)decision]);
         // 提交或取消前，只有持有该预留的生产者能写入对应的缓冲。
         internal BorrowedLogRecord GetRecordBuffer(QueueReservation token) => token.RecordBuffer;
         internal ShortLogText GetTextBuffer(QueueReservation token) => token.TextBuffer;
@@ -429,7 +541,7 @@ namespace Logos
         // 生产者调用快速失败：不自旋、不等待容量或 I/O。冻结的输入是受信任的内部估算值。
         public QueueDecision TryReserve(LogLevel level, int estimatedBytes, out QueueReservation reservation)
             => TryReserve(level, estimatedBytes, out reservation, out _);
-        internal QueueDecision TryReserve(LogLevel level, int estimatedBytes, out QueueReservation reservation, out AdmissionReason quotaReason, bool terminalSummary = false, bool keepGate = false, bool startupEligible = false)
+        internal QueueDecision TryReserve(LogLevel level, int estimatedBytes, out QueueReservation reservation, out AdmissionReason quotaReason, bool terminalSummary = false, bool keepGate = false, bool startupEligible = false, int boundedLength = -1)
         {
             reservation = default;
             quotaReason = AdmissionReason.Accepted;
@@ -459,7 +571,22 @@ namespace Logos
                 int index = recycled >= 0 ? recycled : p.Free >= 0 ? p.Free : p.Returned.Head;
                 if (index < 0 || estimatedBytes > p.ByteCapacity - Volatile.Read(ref p.Bytes))
                     return QueueDecision.Full;
-                RecordBuffer buffer = p.AcquireBuffer(index, estimatedBytes);
+                long occupied = (long)Volatile.Read(ref p.Bytes) + estimatedBytes;
+                RecordBuffer buffer = p.AcquireBuffer(index, occupied);
+                ulong lease = ++nextLease;
+                sbyte mid = -1;
+                if (boundedLength >= 0)
+                {
+                    TextBufferDecision reason;
+                    if (boundedLength > ShortLogText.MediumCapacity) reason = TextBufferDecision.TooLong;
+                    else if (buffer.Record == null) reason = TextBufferDecision.NoRecord;
+                    else if (boundedLength <= ShortLogText.Capacity) reason = TextBufferDecision.BorrowedShort;
+                    else if (p.Medium == null) reason = TextBufferDecision.Disabled;
+                    else buffer.Text = p.Medium.TryBorrow(lease, p.CanRebuildMedium(occupied), out mid, out reason);
+                    if (reason != TextBufferDecision.BorrowedShort && reason != TextBufferDecision.BorrowedMedium)
+                        buffer.Text = null;
+                    textBufferCounts[(int)reason]++;
+                }
                 ref Slot slot = ref slots[index];
                 if (recycled >= 0)
                     p.BufferedReturned.Pop();
@@ -470,7 +597,8 @@ namespace Logos
                 slot.State = SlotState.Reserved;
                 slot.Next = -1;
                 slot.Bytes = estimatedBytes;
-                slot.Lease = ++nextLease;
+                slot.Lease = lease;
+                slot.MediumSlot = mid;
                 int count = Interlocked.Increment(ref p.Count);
                 int bytes = Interlocked.Add(ref p.Bytes, estimatedBytes);
                 reservedCount++;
@@ -580,8 +708,9 @@ namespace Logos
                 if (!IsLiveReservation(reservation))
                     return false;
                 reservedCount--;
-                reservation.RecordBuffer?.ClearBorrowedFields();
-                reservation.TextBuffer?.Clear();
+                bool isMedium = slots[reservation.Slot].MediumSlot >= 0;
+                reservation.RecordBuffer?.ClearBorrowedFields(clearText: !isMedium);
+                if (!isMedium) reservation.TextBuffer?.Clear();
                 ReleaseSlot(reservation.Slot);
                 return true;
             }
@@ -787,10 +916,14 @@ namespace Logos
         {
             if (startupEnabled && slot.Record != null && !slot.Record.QuotaDayTag.HasValue)
                 Interlocked.Decrement(ref startupQueued);
+            int mid = slot.MediumSlot;
+            slot.MediumSlot = -1;
+            (slot.Record as BorrowedLogRecord)?.ClearBorrowedFields(clearText: mid < 0);
+            if (mid >= 0) part.Medium.Return(mid, slot.Lease);
+            // 中号正文清除并结算以后才归还其在途字节，避免短暂的无预算持有。
             Interlocked.Decrement(ref part.Count);
             Interlocked.Add(ref part.Bytes, -slot.Bytes);
             slot.Bytes = 0;
-            (slot.Record as BorrowedLogRecord)?.ClearBorrowedFields();
             slot.Record = null;
             slot.State = SlotState.Free;
         }

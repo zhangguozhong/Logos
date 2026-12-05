@@ -6,6 +6,7 @@ namespace Logos
     {
         private static LoggingPipeline bound;
         /// <summary>仅在显式请求时分配自有观察快照；日志调用不分配该快照。</summary>
+        internal static int FormatScratchLimit => Volatile.Read(ref bound)?.FormatScratchLimit ?? 1025;
         public static LoggingHealthSnapshot GetHealthSnapshot() => LoggingHealthSnapshot.Capture(Volatile.Read(ref bound));
         // 只有 Unity 生命周期所有者可以绑定；公共日志调用不会启动工作线程或订阅事件。
         // 公开入口通过绑定的流水线接受业务日志；会话卸载时必须核对绑定对象，以免迟到的清理移除新会话。

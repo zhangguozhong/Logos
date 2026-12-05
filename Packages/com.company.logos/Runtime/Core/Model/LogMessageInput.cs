@@ -6,6 +6,10 @@ namespace Logos
     internal readonly ref struct LogMessageInput
     {
         private readonly ReadOnlySpan<char> input;
+        private readonly DecimalInfoTemplate deferred;
+        private readonly ReadOnlySpan<int> arguments;
+        private readonly Span<char> destination;
+        private readonly MixedFormatValue[] mixed;
         private readonly string prefix, suffix;
         private ReadOnlySpan<char> Head => numberChars == 0 ? input : prefix.AsSpan();
         private readonly long number;
@@ -13,7 +17,7 @@ namespace Logos
         internal bool Provided { get; }
         internal int Length => (int)Math.Min(int.MaxValue, (long)Head.Length + numberChars + (suffix?.Length ?? 0));
 
-        internal LogMessageInput(ReadOnlySpan<char> text)
+        internal LogMessageInput(ReadOnlySpan<char> text) : this()
         {
             input = text;
             prefix = suffix = null;
@@ -22,7 +26,7 @@ namespace Logos
             Provided = true;
         }
 
-        internal LogMessageInput(string prefix, long value, string suffix)
+        internal LogMessageInput(string prefix, long value, string suffix) : this()
         {
             input = default;
             this.prefix = prefix;
@@ -35,6 +39,29 @@ namespace Logos
             Provided = true;
         }
 
+        // input 的长度在准入前已精确计算；队列预留成功后才会读取其中的字符。
+        internal LogMessageInput(DecimalInfoTemplate template, ReadOnlySpan<int> values, Span<char> target)
+            : this((ReadOnlySpan<char>)target)
+        {
+            deferred = template;
+            arguments = values;
+            destination = target;
+        }
+
+        internal LogMessageInput(DecimalInfoTemplate template, MixedFormatValue[] values, Span<char> target)
+            : this((ReadOnlySpan<char>)target)
+        {
+            deferred = template;
+            mixed = values;
+            destination = target;
+        }
+
+        internal void RenderIfDeferred()
+        {
+            if (mixed != null) deferred.RenderMixed(mixed, destination);
+            else if (deferred != null) deferred.Render(arguments, destination);
+        }
+
         private static ulong Magnitude(long value) => value < 0 ? (ulong)(-(value + 1)) + 1 : (ulong)value;
 
         private char BoundaryChar(int index)
@@ -44,6 +71,19 @@ namespace Logos
             index -= head.Length;
             // 数字和负号均为 ASCII；这里仅供代理对判断使用。
             return index < numberChars ? '0' : suffix[index - numberChars];
+        }
+
+        // 只有截断点可能改变借槽类型（129/513）时才需要检查代理对。
+        // 延迟正文尚未写入 destination，此时只读取布局与实参中的边界字符。
+        internal int ReservationTextLength(int limit)
+        {
+            int length = Length;
+            if (length <= limit) return length;
+            if (limit != ShortLogText.Capacity + 1 && limit != ShortLogText.MediumCapacity + 1)
+                return limit;
+            if (deferred == null) return BoundedLength(limit, out _);
+            return char.IsSurrogatePair(deferred.BoundaryChar(limit - 1, arguments, mixed),
+                deferred.BoundaryChar(limit, arguments, mixed)) ? limit - 1 : limit;
         }
 
         internal int BoundedLength(int limit, out bool truncated)
@@ -95,7 +135,9 @@ namespace Logos
     internal sealed class ShortLogText
     {
         internal const int Capacity = 128;
-        private readonly char[] chars = new char[Capacity];
+        internal const int MediumCapacity = 512;
+        private readonly char[] chars;
+        internal ShortLogText(int capacity = Capacity) => chars = new char[capacity];
         private int length;
         private string text;
         internal ReadOnlySpan<char> Span => chars.AsSpan(0, length);

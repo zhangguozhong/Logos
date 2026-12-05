@@ -74,9 +74,9 @@ namespace Logos
         public ReadOnlySpan<char> MessageSpan => message is ShortLogText text ? text.Span : ((string)message).AsSpan();
         public int MessageLength => MessageSpan.Length;
 
-        internal void ClearBorrowedFields()
+        internal void ClearBorrowedFields(bool clearText = true)
         {
-            if (message is ShortLogText text) text.Clear();
+            if (clearText && message is ShortLogText text) text.Clear();
             message = null;
             Context = null;
             SourceId = EventTypeId = Stack = identity = cachedId = null;

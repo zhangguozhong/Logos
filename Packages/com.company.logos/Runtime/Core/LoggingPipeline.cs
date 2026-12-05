@@ -12,6 +12,7 @@ namespace Logos
     {
         private readonly object lifecycle = new object();
         private readonly LoggingOptions options;
+        internal int FormatScratchLimit => options.MaxMessageChars + 1;
         private readonly AdmissionPolicy policy;
         private readonly RateLimiter rateLimiter;
         private readonly BoundedLogQueue queue;
@@ -323,7 +324,8 @@ namespace Logos
                 bool shortWarn = level == LogLevel.Warn && clock is StopwatchClock && diagnosticMetadata == null
                     && summary == null && (message?.Length ?? 0) <= options.MaxMessageChars
                     && (stack?.Length ?? 0) <= options.MaxStackChars;
-                QueueDecision reserve = queue.TryReserve(level, memoryBytes, out token, out var quotaReason, terminal, shortWarn, startupEligible);
+                QueueDecision reserve = queue.TryReserve(level, memoryBytes, out token, out var quotaReason, terminal, shortWarn, startupEligible,
+                    messageInput.Provided ? messageInput.ReservationTextLength(options.MaxMessageChars) : -1);
                 if (reserve != QueueDecision.Reserved)
                     return result = MapQueue(reserve, AdmissionStage.Reservation, quotaReason);
                 reserved = true;
@@ -340,8 +342,9 @@ namespace Logos
                 object boundedMessage;
                 if (messageInput.Provided)
                 {
+                    messageInput.RenderIfDeferred();
                     int length = messageInput.BoundedLength(options.MaxMessageChars, out messageTruncated);
-                    var buffer = length <= ShortLogText.Capacity ? queue.GetTextBuffer(token) : null;
+                    var buffer = queue.GetTextBuffer(token);
                     if (buffer != null)
                     {
                         messageInput.CopyTo(buffer.BeginWrite(length));
