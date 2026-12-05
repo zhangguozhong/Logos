@@ -34,3 +34,25 @@
 用 `LogosSession.GetHealthSnapshot()` 按等级和原因区分 `RejectedBeforeAccept` 与 `DroppedAfterAccept`。运行中计数可能跨越多个时刻；需要完整对账时在安全停止后读取。恢复和磁盘配额相关的拒绝见[本地留存](local-journal.md)。
 
 可选 Unity 错误采集将异常、Error、Assert 记为 Error，来源为 Unity，事件类型分别为 `unity.exception`、`unity.error`、`unity.assert`。旁路与业务共享错误队列和当日错误额度。[采集配置](getting-started.md#unity-错误采集)
+
+## C# 10 多参数插值（可选候选）
+
+直接把插值表达式传给普通 Info，可以保留多个参数、对齐和格式说明。
+
+```csharp
+int orderId = 123;
+long itemId = 42;
+string sku = "货架";
+LogosLog.Info($"order={orderId} item={itemId:X8} sku={sku,8}", "order.sorted");
+```
+
+在本机验证的 Unity 2022.3.62f3c1 工程中，在 `Assets/csc.rsp` 加入以下两行，再重新编译 SDK 和使用此重载的业务程序集。
+
+```text
+-langversion:10.0
+-define:LOGOS_CSHARP10_INTERPOLATION
+```
+
+开关默认关闭。使用这项功能时，所有直接通过插值调用该 API 的程序集均需支持 C# 10。项目原有响应文件中的其他编译参数应保留。
+
+对于短消息，编译器逐项写入当前调用自有的 128 字符缓冲。常见整数、浮点数、布尔值、字符和已有字符串有专用重载；数值和对齐沿用调用线程当前文化。消息超过缓冲、复杂格式超出临时空间、可空数值装箱或自定义对象格式化时可能分配。最终长度限制、截断标记、限流、队列和 UID 归属由原管线处理。先把插值结果赋给 string 再传入时，字符串已在调用方构造。插值表达式仍会求值，业务表达式自身产生的分配不属于处理器。
