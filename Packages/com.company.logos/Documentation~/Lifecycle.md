@@ -12,7 +12,7 @@
 
 ## 初始化与重复接入
 
-在 Unity 运行时初始化后，从主线程调用所选模式的 `LogosSdk.TryInitialize`。启动前没有历史消息缓冲。相同配置值和相同依赖实例返回 `AlreadyInitialized` 和原会话；不同的有效请求返回 `ConfigurationConflict`。遇到冲突应由原 owner 协调，避免通过全局会话接管其他调用方的实例。调整队列或速率预算需安全停止后重建；运行中的开关和等级可用 `TryUpdatePolicy` 更新。[初始化示例](getting-started.md)
+在 Unity 运行时初始化后，从主线程调用所选模式的 `LogosSdk.TryInitialize`。启动前没有历史消息缓冲。相同配置值和相同依赖实例返回 `AlreadyInitialized` 和原会话；不同的有效请求返回 `ConfigurationConflict`。遇到冲突应由原 owner 协调，避免通过全局会话接管其他调用方的实例。调整队列或速率预算需安全停止后重建；在主线程调用 `TryUpdatePolicy` 可调整运行中的日志开关、最低等级和已订阅会话的 Unity 错误采集档位。是否订阅及旁路的突发容量、补充速率由启动配置决定。[初始化示例](getting-started.md)
 
 自定义处理器模式直接返回 `LogosSession`；本地留存和上传模式使用返回对象的 `UnitySession` 访问以下接口。保存 `UnityInstanceId` 和 `Generation` 随宿主通知传回，`TryAttach(instanceId, generation)` 可确认当前运行实例。
 
@@ -27,7 +27,7 @@
 
 ## 安全停止
 
-宿主准备销毁 runtime 时，在 Unity 主线程**每帧调用一次** `LogosSdk.TryStopForUnload(owner, budget)`，直到返回 `true`。首次调用确定排空预算；后续轮询不会延长截止时间。需要尽快放弃待处理记录时，首次调用可传 `dropPending: true`。
+宿主准备销毁 runtime 时，在 Unity 主线程**每帧调用一次** `LogosSdk.TryStopForUnload(owner, budget)`，直到返回 `true`。启用 Unity 错误采集的会话还会等待已进入的回调退出。首次调用确定排空预算；后续轮询不会延长截止时间。需要尽快放弃待处理记录时，首次调用可传 `dropPending: true`。
 
 返回 `false` 时保留 owner 和 runtime，下帧继续。即使出现 `StopTimedOut` 或 `Faulted`，也要等安全卸载入口放行。初始化返回 `false` 但给出了非空 owner 时同样需要收尾；传入空值或旧 owner 不会停止另一个活动会话。需要最终计数时，通过保留的 `LogosSession.GetHealthSnapshot()` 查询。
 
