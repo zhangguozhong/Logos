@@ -157,11 +157,27 @@ namespace Logos.Storage
             DropStatistics = new DropStatisticsCheckpoint(CheckThread);
         }
 
-        public static string FileName(long day) =>
-            new DateTime(checked(day * TimeSpan.TicksPerDay), DateTimeKind.Utc).ToString(
-                "yyyy-MM-dd",
-                CultureInfo.InvariantCulture
-            ) + ".logos";
+        public static string FileName(long day)
+        {
+            // 保留既有 UTC 天序与溢出检查。文件协议使用固定 ASCII 数字，无需加载文化格式化器。
+            var date = new DateTime(checked(day * TimeSpan.TicksPerDay), DateTimeKind.Utc);
+            Span<char> name = stackalloc char[16];
+            int year = date.Year;
+            WriteTwoDigits(name, 0, year / 100);
+            WriteTwoDigits(name, 2, year % 100);
+            name[4] = '-';
+            WriteTwoDigits(name, 5, date.Month);
+            name[7] = '-';
+            WriteTwoDigits(name, 8, date.Day);
+            ".logos".AsSpan().CopyTo(name.Slice(10));
+            return new string(name);
+        }
+
+        private static void WriteTwoDigits(Span<char> destination, int offset, int value)
+        {
+            destination[offset] = (char)('0' + value / 10);
+            destination[offset + 1] = (char)('0' + value % 10);
+        }
 
         private string DayPath(long day) => Path.Combine(lease.CanonicalPath, FileName(day));
 
