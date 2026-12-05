@@ -118,15 +118,13 @@ namespace Logos.Storage
         private BlockMetadata CreateMetadata(VerifiedFileHeader header, KeyMaterial key, LogContext context, LogLevel level, long utc, long sequence)
         {
             var metadata = new BlockMetadata(header, context, level, utc, sequence, Fingerprint(context));
-            byte[] mac = key.CopyAuthenticationKey();
             try
             {
-                FillDigests(metadata.Digests, header, context, mac);
+                FillDomainDigests(metadata.Digests, header, context, key);
                 return metadata;
             }
             finally
             {
-                Wire.Clear(mac);
                 Wire.Clear(contextScratch);
             }
         }
@@ -235,18 +233,10 @@ namespace Logos.Storage
             }
         }
 
-        private void FillDigests(byte[] target, VerifiedFileHeader h, LogContext c, byte[] mac)
-        {
-            using (var hmac = new HMACSHA256(mac))
-            {
-                FillDomainDigests(target, h, c, hmac);
-            }
-        }
-
-        private void FillDomainDigests(byte[] target, VerifiedFileHeader h, LogContext c, HMACSHA256 hmac)
+        private void FillDomainDigests(byte[] target, VerifiedFileHeader h, LogContext c, KeyMaterial key)
         {
             Wire.Put64(contextScratch, 0, c.IdentityContextVersion);
-            Digest(target, 0, AuthorizationDomain, h, hmac, 8);
+            Digest(target, 0, AuthorizationDomain, h, key, 8);
             int n = Encoding.UTF8.GetBytes(
                 c.AppSessionId,
                 0,
@@ -254,9 +244,9 @@ namespace Logos.Storage
                 contextScratch,
                 0
             );
-            Digest(target, 32, AppSessionDomain, h, hmac, n);
+            Digest(target, 32, AppSessionDomain, h, key, n);
             n = Encoding.UTF8.GetBytes(c.UnityVisitId, 0, c.UnityVisitId.Length, contextScratch, 0);
-            Digest(target, 64, UnityVisitDomain, h, hmac, n);
+            Digest(target, 64, UnityVisitDomain, h, key, n);
             n = Encoding.UTF8.GetBytes(
                 c.UnityInstanceId,
                 0,
@@ -264,7 +254,7 @@ namespace Logos.Storage
                 contextScratch,
                 0
             );
-            Digest(target, 96, UnityInstanceDomain, h, hmac, n);
+            Digest(target, 96, UnityInstanceDomain, h, key, n);
         }
 
         private void Digest(
@@ -272,25 +262,12 @@ namespace Logos.Storage
             int offset,
             byte[] domain,
             VerifiedFileHeader h,
-            HMACSHA256 hmac,
+            KeyMaterial key,
             int length
         )
         {
-            // 四个域各自计算完整 HMAC，只在本次建块调用中共用密钥调度。
-            hmac.Initialize();
-            hmac.TransformBlock(domain, 0, domain.Length, null, 0);
-            hmac.TransformBlock(h.DirectoryId, 0, h.DirectoryId.Length, null, 0);
-            hmac.TransformBlock(contextScratch, 0, length, null, 0);
-            hmac.TransformFinalBlock(Array.Empty<byte>(), 0, 0);
-            byte[] hash = hmac.Hash;
-            try
-            {
-                Buffer.BlockCopy(hash, 0, target, offset, 32);
-            }
-            finally
-            {
-                Wire.Clear(hash);
-            }
+            key.Authenticate(target.AsSpan(offset, 32), domain, new ArraySegment<byte>(h.DirectoryId),
+                new ArraySegment<byte>(contextScratch, 0, length));
         }
 
         /// <summary>将已暂存的 schema 正文封装到调用者的待处理槽位。槽位可别名：压缩完成后才开始输出。</summary>
@@ -340,8 +317,7 @@ namespace Logos.Storage
             CheckFile(h, key);
             // 压缩失败时输出长度未知，保守清空整块；正常输出只需清除写过的前缀。
             int compressedToClear = compressed.Length, payloadToClear = 0;
-            byte[] enc = null,
-                mac = null;
+            byte[] enc = null;
             try
             {
                 // 写入别名目标前，始终先将选定载荷复制到自有工作区。
@@ -388,7 +364,6 @@ namespace Logos.Storage
                 else
                     sequence++;
                 enc = key.CopyEncryptionKey();
-                mac = key.CopyAuthenticationKey();
                 Array.Clear(destination, offset, 256);
                 Buffer.BlockCopy(Magic, 0, destination, offset, 8);
                 Wire.Put16(destination, offset + 8, 1);
@@ -437,16 +412,9 @@ namespace Logos.Storage
                 Array.Clear(destination, footer, 16);
                 Buffer.BlockCopy(FooterMagic, 0, destination, footer, 8);
                 Wire.Put32(destination, footer + 8, (uint)wireLength);
-                Wire.MacInto(
-                    mac,
-                    destination,
-                    offset + 256 + cipherLength,
-                    new ArraySegment<byte>(Domain),
-                    new ArraySegment<byte>(h.Hash),
-                    new ArraySegment<byte>(destination, offset, 256),
-                    new ArraySegment<byte>(destination, offset + 256, cipherLength),
-                    new ArraySegment<byte>(destination, footer, 16)
-                );
+                key.Authenticate(destination.AsSpan(offset + 256 + cipherLength, 32), Domain,
+                    new ArraySegment<byte>(h.Hash), new ArraySegment<byte>(destination, offset, 256 + cipherLength),
+                    new ArraySegment<byte>(destination, footer, 16));
                 written = wireLength;
                 failure = BlockSealFailure.None;
                 return true;
@@ -466,7 +434,6 @@ namespace Logos.Storage
             finally
             {
                 Wire.Clear(enc);
-                Wire.Clear(mac);
                 Array.Clear(compressed, 0, compressedToClear);
                 if (ReferenceEquals(plain, plaintext))
                     Array.Clear(plaintext, 0, plainLength);
@@ -548,20 +515,12 @@ namespace Logos.Storage
             )
                 throw new StorageFormatException();
             int cipherLength = length - 304;
-            byte[] enc = null,
-                mac = key.CopyAuthenticationKey();
+            byte[] enc = null;
             try
             {
-                Wire.MacInto(
-                    mac,
-                    contextScratch,
-                    0,
-                    new ArraySegment<byte>(Domain),
-                    new ArraySegment<byte>(h.Hash),
-                    new ArraySegment<byte>(wire, offset, 256),
-                    new ArraySegment<byte>(wire, offset + 256, cipherLength),
-                    new ArraySegment<byte>(wire, offset + length - 16, 16)
-                );
+                key.Authenticate(contextScratch.AsSpan(0, 32), Domain,
+                    new ArraySegment<byte>(h.Hash), new ArraySegment<byte>(wire, offset, 256 + cipherLength),
+                    new ArraySegment<byte>(wire, offset + length - 16, 16));
                 // 认证范围包括所属文件头的摘要、块头、密文和尾部。全部匹配后才能解密，防止同密钥下的块被移用到另一个文件。
                 if (!Wire.Equal(contextScratch, 0, wire, offset + 256 + cipherLength, 32))
                     throw new StorageAuthenticationException();
@@ -649,7 +608,6 @@ namespace Logos.Storage
             finally
             {
                 Wire.Clear(enc);
-                Wire.Clear(mac);
                 Wire.Clear(payload);
                 Wire.Clear(plaintext);
                 Wire.Clear(contextScratch);

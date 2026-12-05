@@ -50,16 +50,7 @@ namespace Logos.Storage
             b[64] = (byte)key.KeyId.Length;
             Encoding.ASCII.GetBytes(key.KeyId, 0, key.KeyId.Length, b, 65);
             b[129] = 1;
-            byte[] mac = key.CopyAuthenticationKey();
-            try
-            {
-                var tag = Wire.Mac(mac, Domain, Wire.Slice(b, 0, 480));
-                Buffer.BlockCopy(tag, 0, b, 480, 32);
-            }
-            finally
-            {
-                Array.Clear(mac, 0, mac.Length);
-            }
+            key.Authenticate(b.AsSpan(480, 32), Domain, new ArraySegment<byte>(b, 0, 480));
             return new VerifiedFileHeader(b);
         }
 
@@ -70,23 +61,12 @@ namespace Logos.Storage
         {
             if (bytes == null || bytes.Length != 512 || key == null)
                 throw new StorageFormatException();
-            byte[] mac = key.CopyAuthenticationKey();
-            try
-            {
-                if (
-                    !Wire.Equal(
-                        Wire.Mac(mac, Domain, Wire.Slice(bytes, 0, 480)),
-                        Wire.Slice(bytes, 480, 32)
-                    )
-                )
-                    throw new StorageAuthenticationException();
-            }
-            finally
-            {
-                Array.Clear(mac, 0, mac.Length);
-            }
+            Span<byte> tag = stackalloc byte[32];
+            key.Authenticate(tag, Domain, new ArraySegment<byte>(bytes, 0, 480));
+            if (!CryptographicOperations.FixedTimeEquals(tag, bytes.AsSpan(480, 32)))
+                throw new StorageAuthenticationException();
             if (
-                !Wire.Equal(Wire.Slice(bytes, 0, 8), Magic)
+                !Wire.Equal(bytes, 0, Magic, 0, 8)
                 || Wire.U16(bytes, 8) != 1
                 || Wire.U16(bytes, 10) != 512
                 || Wire.U32(bytes, 12) != 1

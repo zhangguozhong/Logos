@@ -10,6 +10,8 @@ namespace Logos.Storage
         private readonly byte[] enc,
             mac;
         private bool disposed;
+        // Pin the keyed state to the lifetime of this exact material. A key ID may be reused after rotation.
+        private IncrementalHash authenticator;
         private readonly byte[] materialFingerprint = new byte[32];
         private bool fingerprintReady;
         public string KeyId
@@ -53,6 +55,36 @@ namespace Logos.Storage
         {
             Check();
             return (byte[])mac.Clone();
+        }
+
+        // Always authenticate all supplied bytes. Serialize access when the same key is shared by codecs.
+        internal void Authenticate(Span<byte> tag, byte[] domain, ArraySegment<byte> first,
+            ArraySegment<byte> second = default, ArraySegment<byte> third = default)
+        {
+            lock (mac)
+            {
+                Check();
+                try
+                {
+                    if (authenticator == null)
+                        authenticator = IncrementalHash.CreateHMAC(HashAlgorithmName.SHA256, mac);
+                    authenticator.AppendData(domain);
+                    authenticator.AppendData(first.Array, first.Offset, first.Count);
+                    if (second.Count > 0)
+                        authenticator.AppendData(second.Array, second.Offset, second.Count);
+                    if (third.Count > 0)
+                        authenticator.AppendData(third.Array, third.Offset, third.Count);
+                    if (!authenticator.TryGetHashAndReset(tag, out int written) || written != 32)
+                        throw new CryptographicException("Unable to authenticate journal bytes.");
+                }
+                catch
+                {
+                    var failed = authenticator;
+                    authenticator = null;
+                    failed?.Dispose();
+                    throw;
+                }
+            }
         }
 
         // KeyId 不是密钥材料身份。延迟计算并限定在本密钥生命周期内，不跨轮换缓存。
@@ -105,12 +137,17 @@ namespace Logos.Storage
 
         public void Dispose()
         {
-            if (disposed)
-                return;
-            Array.Clear(enc, 0, enc.Length);
-            Array.Clear(mac, 0, mac.Length);
-            Wire.Clear(materialFingerprint);
-            disposed = true;
+            lock (mac)
+            {
+                if (disposed)
+                    return;
+                disposed = true;
+                Array.Clear(enc, 0, enc.Length);
+                Array.Clear(mac, 0, mac.Length);
+                Wire.Clear(materialFingerprint);
+                authenticator?.Dispose();
+                authenticator = null;
+            }
         }
     }
 }
