@@ -303,8 +303,8 @@ namespace Logos
                     return false;
                 }
                 hasPin = true;
-                LogRecord record = pin.Record;
-                batch[0] = record;
+                ILogRecordView record = pin.View;
+                batch[0] = record as LogRecord;
                 Volatile.Write(ref inFlight, 1);
                 Volatile.Write(ref inFlightBytes, RecordMemoryCost.Of(record));
                 Interlocked.Increment(ref inFlightByLevel[(int)record.Level]);
@@ -318,7 +318,9 @@ namespace Logos
                     ResolveCurrentPin(true, pin.StartupFailure);
                     return true;
                 }
-                BatchTransferResult result = buffered.TransferBatch(new LogBatchView(batch, 0, 1), context);
+                BatchTransferResult result = buffered is IScopedLogRecordProcessor scoped
+                    ? scoped.TransferBorrowed(record, context)
+                    : buffered.TransferBatch(new LogBatchView(batch, 0, 1), context);
                 if (!ValidTransfer(result, context))
                     throw new InvalidOperationException("Processor violated transfer protocol.");
                 if (result.TransferredPrefix == 1)
@@ -359,13 +361,13 @@ namespace Logos
         }
         private void ResolveCurrentPin(bool remove, AdmissionReason? reason)
         {
-            LogRecord record = pin.Record;
+            LogLevel level = pin.View.Level; // ResolvePin 一旦归还槽位，另一生产者就能复用记录。
             bool transferred = remove && !reason.HasValue;
             if (!queue.ResolvePin(pin, remove, transferred) && !(remove && queue.ResolvePin(pin, true, transferred, confirmPrevious: true)))
                 throw new InvalidOperationException("Lost worker pin identity.");
             if (reason.HasValue)
-                Interlocked.Increment(ref bufferedDrops[(int)record.Level * HealthCounters.ReasonCount + (int)reason.Value]);
-            Interlocked.Decrement(ref inFlightByLevel[(int)record.Level]);
+                Interlocked.Increment(ref bufferedDrops[(int)level * HealthCounters.ReasonCount + (int)reason.Value]);
+            Interlocked.Decrement(ref inFlightByLevel[(int)level]);
             batch[0] = null;
             pin = default;
             hasPin = false;
@@ -386,7 +388,7 @@ namespace Logos
                     return;
                 }
                 hasPin = true;
-                Interlocked.Increment(ref inFlightByLevel[(int)pin.Record.Level]);
+                Interlocked.Increment(ref inFlightByLevel[(int)pin.View.Level]);
                 ResolveCurrentPin(true, reason);
             }
         }

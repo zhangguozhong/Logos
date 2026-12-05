@@ -56,7 +56,7 @@ namespace Logos
             this.clock = clock ?? new StopwatchClock();
             recordPrefix = Guid.NewGuid().ToString("N") + "-";
             rateLimiter = new RateLimiter(this.options, this.clock);
-            queue = new BoundedLogQueue(this.options, generation, incidentInfo != null);
+            queue = new BoundedLogQueue(this.options, generation, incidentInfo != null, processor is IScopedLogRecordProcessor);
             // 缺少处理器明确表示流水线尚未就绪；不创建线程或信号句柄。
             if (processor != null)
             {
@@ -339,9 +339,10 @@ namespace Logos
                 if (number <= 0)
                     throw new InvalidOperationException("Pipeline sequence exhausted.");
                 var utc = recovered == 0 || !options.LegacyRepeatSummaryForBenchmark ? (sessionStart?.Utc ?? DateTime.UtcNow) : repeatSlot.FirstUtc;
-                var record = new LogRecord(level, SourceName(source), eventTypeId, recordPrefix, number, recovered == 0 ? utc : repeatSlot.FirstUtc,
+                var recordUtc = recovered == 0 ? utc : repeatSlot.FirstUtc;
+                var record = BorrowedLogRecord.Create(queue.GetRecordBuffer(token), level, SourceName(source), eventTypeId, recordPrefix, number, recordUtc,
                     recovered == 0 ? timestamp : repeatSlot.PendingTicks,
-                    boundedMessage, boundedStack, contextView, messageTruncated, stackTruncated, token.QuotaDayTag, true, diagnosticMetadata, unitySidecar);
+                    boundedMessage, boundedStack, contextView, messageTruncated, stackTruncated, token.QuotaDayTag, diagnosticMetadata, unitySidecar);
                 bool retiringTail = summary != null && capturedContext != null && !terminal;
                 QueueDecision commit = queue.TryCommit(token, record, out quotaReason, terminal,
                     retiringTail ? summary.FirstQueueSlot : -1, retiringTail ? summary.FirstSequence : 0);
@@ -357,7 +358,7 @@ namespace Logos
                     && incidentObservation > 0 && Nullable.Equals(quotaTag, token.QuotaDayTag)
                     && incidentInfo.TryTrigger(controlView, token.QuotaDayTag, incidentObservation, timestamp, number))
                     worker.NotifyWork();
-                repeatSlot?.Remember(record, controlView, recovered, timestamp, token.Slot);
+                repeatSlot?.Remember(number, recordUtc, token.QuotaDayTag, (string)boundedMessage, boundedStack, controlView, recovered, timestamp, token.Slot);
                 if (recovered != 0) repeatSlot.LastUtcTicks = utc.Ticks;
                 if (repeatSlot is RunSlot first)
                 {

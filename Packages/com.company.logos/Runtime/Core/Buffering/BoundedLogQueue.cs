@@ -17,13 +17,17 @@ namespace Logos
         internal readonly long Generation;
         internal readonly ulong Lease;
         internal readonly int Slot;
+        internal readonly BorrowedLogRecord RecordBuffer;
+        internal readonly ShortLogText TextBuffer;
         internal readonly QuotaDayTag? QuotaDayTag;
-        internal QueueReservation(BoundedLogQueue owner, long generation, ulong lease, int slot, QuotaDayTag? quotaDayTag = null)
+        internal QueueReservation(BoundedLogQueue owner, long generation, ulong lease, int slot, QuotaDayTag? quotaDayTag = null, BorrowedLogRecord recordBuffer = null, ShortLogText textBuffer = null)
         {
             Owner = owner;
             Generation = generation;
             Lease = lease;
             Slot = slot;
+            RecordBuffer = recordBuffer;
+            TextBuffer = textBuffer;
             QuotaDayTag = quotaDayTag;
         }
     }
@@ -249,7 +253,7 @@ namespace Logos
             public SlotState State;
             public int Next, Bytes, Partition;
             public ulong Lease;
-            public LogRecord Record;
+            public ILogRecordView Record;
         }
         // 两端各自串行。先写入索引再发布写游标；读端归还读游标后槽位才可覆盖。
         private sealed class IndexRing
@@ -311,22 +315,82 @@ namespace Logos
             }
         }
 
+        private struct RecordBuffer
+        {
+            internal BorrowedLogRecord Record;
+            internal ShortLogText Text;
+        }
+
         private struct Partition
         {
-            public readonly IndexRing Published, Returned;
+            public readonly IndexRing Published, Returned, BufferedReturned;
+            private readonly int start;
+            private readonly RecordBuffer[] buffers;
+            public bool HasBuffer(int index) => (uint)(index - start) < (buffers?.Length ?? 0) + spareCount;
+            private RecordBuffer[] spareBuffers;
+            private readonly int spareBytes, spareCount;
+
+            public RecordBuffer AcquireBuffer(int index, int estimate)
+            {
+                // 辅助缓存完全由分区当前空余字节出资；让出整张表为常数时间。
+                // 已借出的记录由 token 或队首独立持有，仍按原记录估算收费。
+                long occupied = (long)Volatile.Read(ref Bytes) + estimate;
+                if (spareBuffers != null && occupied + spareBytes > ByteCapacity)
+                    spareBuffers = null;
+
+                int local = index - start;
+                int permanent = buffers?.Length ?? 0;
+                if (local < permanent) return buffers[local];
+                int extra = local - permanent;
+                if (extra >= spareCount) return default;
+                // 高水位后仅在半空时恢复，避免临界点来回抖动。每次仅补建自己借用的一格。
+                if (spareBuffers == null)
+                {
+                    if (occupied > (ByteCapacity - spareBytes) / 2) return default;
+                    spareBuffers = new RecordBuffer[spareCount];
+                }
+                ref RecordBuffer cell = ref spareBuffers[extra];
+                if (cell.Record == null) cell = CreateBuffer();
+                return cell;
+            }
+
+            private static RecordBuffer CreateBuffer() =>
+                new RecordBuffer { Record = new BorrowedLogRecord(), Text = new ShortLogText() };
+
+            private static RecordBuffer[] AllocateBuffers(int count)
+            {
+                if (count == 0) return null;
+                var result = new RecordBuffer[count];
+                for (int i = 0; i < count; i++)
+                    result[i] = CreateBuffer();
+                return result;
+            }
+
             public int Head => Published.Head;
             public int Free, Count, Bytes, PeakCount, PeakBytes;
             public readonly int ByteCapacity;
-            public Partition(int start, int count, int bytes)
+            public Partition(int start, int count, int bytes, int configuredCount, int recordLimit, bool borrowRecords)
             {
+                this.start = start;
+                // 每条记录至少占 2048 字节；不可达的槽位与两组索引每项至少节省 32/40 字节。
+                // 同样，条数上限乘以单条最大字节后仍闲置的分区容量，可用于常驻缓存。
+                long slack = (IntPtr.Size == 8 ? 40L : 32L) * (configuredCount - count) + Math.Max(0L, bytes - (long)count * recordLimit);
+                // 256 字节覆盖数组和环头；512 字节覆盖记录、短文本、char[128]、引用、索引和对齐。
+                int bufferedCount = borrowRecords ? (int)Math.Min(count, Math.Max(0L, slack - 256) / 512) : 0;
+                buffers = AllocateBuffers(bufferedCount);
+                spareCount = borrowRecords ? Math.Min(256, Math.Min(count - bufferedCount, Math.Max(0, bytes / 4 - 128) / 512)) : 0;
+                spareBuffers = AllocateBuffers(spareCount);
+                spareBytes = spareCount == 0 ? 0 : 128 + 512 * spareCount;
                 Free = start;
                 Published = new IndexRing(count);
-                Returned = new IndexRing(count);
+                int reusable = bufferedCount + spareCount;
+                BufferedReturned = reusable == 0 ? null : new IndexRing(reusable);
+                Returned = new IndexRing(count - reusable);
                 Count = Bytes = PeakCount = PeakBytes = 0;
                 ByteCapacity = bytes;
             }
         }
-        public BoundedLogQueue(LoggingOptions options, long generation = 1, bool reserveIncident = true)
+        public BoundedLogQueue(LoggingOptions options, long generation = 1, bool reserveIncident = true, bool borrowRecords = false)
         {
             if (options == null)
                 throw new ArgumentNullException(nameof(options));
@@ -341,16 +405,27 @@ namespace Logos
             batchBytes = frozen.BatchBytes;
             int normalSlots = frozen.NormalQueueCount - (reserveIncident && frozen.EffectiveIncidentInfoContext ? LoggingOptions.IncidentReservedSlots : 0);
             int normalBytes = frozen.NormalQueueBytes - (reserveIncident && frozen.EffectiveIncidentInfoContext ? LoggingOptions.IncidentReservedBytes : 0);
-            slots = new Slot[normalSlots + frozen.ErrorQueueCount];
-            partitions = new[] { new Partition(0, normalSlots, normalBytes), new Partition(normalSlots, frozen.ErrorQueueCount, frozen.ErrorQueueBytes) };
+            int normalCapacity = borrowRecords ? Math.Min(normalSlots, normalBytes / LoggingOptions.FixedRecordBytes) : normalSlots;
+            int errorCapacity = borrowRecords ? Math.Min(frozen.ErrorQueueCount, frozen.ErrorQueueBytes / LoggingOptions.FixedRecordBytes) : frozen.ErrorQueueCount;
+            slots = new Slot[normalCapacity + errorCapacity];
+            partitions = new[] {
+                new Partition(0, normalCapacity, normalBytes, normalSlots, recordLimit, borrowRecords),
+                new Partition(normalCapacity, errorCapacity, frozen.ErrorQueueBytes, frozen.ErrorQueueCount, recordLimit, borrowRecords)
+            };
+            BorrowsRecords = borrowRecords;
             for (int i = 0; i < slots.Length; i++)
             {
-                int partition = i < normalSlots ? 0 : 1;
-                int end = partition == 0 ? normalSlots : slots.Length;
+                int partition = i < normalCapacity ? 0 : 1;
+                int end = partition == 0 ? normalCapacity : slots.Length;
                 slots[i].Partition = partition;
                 slots[i].Next = i + 1 < end ? i + 1 : -1;
             }
         }
+        internal bool BorrowsRecords { get; }
+        // 提交或取消前，只有持有该预留的生产者能写入对应的缓冲。
+        internal BorrowedLogRecord GetRecordBuffer(QueueReservation token) => token.RecordBuffer;
+        internal ShortLogText GetTextBuffer(QueueReservation token) => token.TextBuffer;
+
         // 生产者调用快速失败：不自旋、不等待容量或 I/O。冻结的输入是受信任的内部估算值。
         public QueueDecision TryReserve(LogLevel level, int estimatedBytes, out QueueReservation reservation)
             => TryReserve(level, estimatedBytes, out reservation, out _);
@@ -380,11 +455,15 @@ namespace Logos
                 }
                 int partition = level >= LogLevel.Error ? 1 : 0;
                 ref Partition p = ref partitions[partition];
-                int index = p.Free >= 0 ? p.Free : p.Returned.Head;
+                int recycled = p.BufferedReturned?.Head ?? -1;
+                int index = recycled >= 0 ? recycled : p.Free >= 0 ? p.Free : p.Returned.Head;
                 if (index < 0 || estimatedBytes > p.ByteCapacity - Volatile.Read(ref p.Bytes))
                     return QueueDecision.Full;
+                RecordBuffer buffer = p.AcquireBuffer(index, estimatedBytes);
                 ref Slot slot = ref slots[index];
-                if (p.Free >= 0)
+                if (recycled >= 0)
+                    p.BufferedReturned.Pop();
+                else if (p.Free >= 0)
                     p.Free = slot.Next;
                 else
                     p.Returned.Pop();
@@ -397,7 +476,7 @@ namespace Logos
                 reservedCount++;
                 p.PeakCount = Math.Max(p.PeakCount, count);
                 p.PeakBytes = Math.Max(p.PeakBytes, bytes);
-                reservation = new QueueReservation(this, generation, slot.Lease, index, reservedTag);
+                reservation = new QueueReservation(this, generation, slot.Lease, index, reservedTag, buffer.Record, buffer.Text);
                 return QueueDecision.Reserved;
             }
             finally
@@ -409,12 +488,12 @@ namespace Logos
         // 任何失败都保留预留。调用者必须在 finally 中取消，包括构造或提交失败时。
         // 提交成功即转移记录所有权；调用者不得修改保留的缓冲区（LogRecord 不可变）。
         public QueueDecision TryCommit(QueueReservation reservation, LogRecord record) => TryCommit(reservation, record, out _);
-        internal QueueDecision TryCommit(QueueReservation reservation, LogRecord record, out AdmissionReason quotaReason, bool terminalSummary = false, int anchorSlot = -1, long anchorSequence = 0)
+        internal QueueDecision TryCommit(QueueReservation reservation, ILogRecordView record, out AdmissionReason quotaReason, bool terminalSummary = false, int anchorSlot = -1, long anchorSequence = 0)
         {
             quotaReason = AdmissionReason.Accepted;
             if (record == null)
                 return QueueDecision.InvalidInput;
-            if (record.Message.Length > messageLimit || record.Stack.Length > stackLimit)
+            if (record.MessageLength > messageLimit || record.Stack.Length > stackLimit)
                 return QueueDecision.RecordTooLarge;
             int actualBytes = RecordMemoryCost.Of(record);
             if (actualBytes > recordLimit)
@@ -501,6 +580,8 @@ namespace Logos
                 if (!IsLiveReservation(reservation))
                     return false;
                 reservedCount--;
+                reservation.RecordBuffer?.ClearBorrowedFields();
+                reservation.TextBuffer?.Clear();
                 ReleaseSlot(reservation.Slot);
                 return true;
             }
@@ -551,8 +632,8 @@ namespace Logos
                     }
                     ref Partition p = ref partitions[partition];
                     ref Slot slot = ref slots[index];
+                    destination[count++] = slot.Record as LogRecord ?? slot.Record.CopyForRetention(slot.Record.QuotaDayTag);
                     p.Published.Pop();
-                    destination[count++] = slot.Record;
                     bytes += slot.Bytes;
                     queuedCount--;
                     queuedByLevel[(int)slot.Record.Level]--;
@@ -572,17 +653,15 @@ namespace Logos
             internal readonly BoundedLogQueue Owner;
             internal readonly int Index;
             internal readonly ulong Lease;
-            internal LogRecord Record
-            {
-                get;
-            }
+            internal readonly ILogRecordView View;
+            internal LogRecord Record => View as LogRecord ?? View?.CopyForRetention(View.QuotaDayTag);
             internal readonly AdmissionReason StartupFailure;
-            internal HeadLease(BoundedLogQueue owner, int index, ulong lease, LogRecord record, AdmissionReason startupFailure = AdmissionReason.Accepted)
+            internal HeadLease(BoundedLogQueue owner, int index, ulong lease, ILogRecordView record, AdmissionReason startupFailure = AdmissionReason.Accepted)
             {
                 Owner = owner;
                 Index = index;
                 Lease = lease;
-                Record = record;
+                View = record;
                 StartupFailure = startupFailure;
             }
         }
@@ -630,7 +709,7 @@ namespace Logos
                 // 临时借用副本绑定首日，回滚仍保留原队首；下次借用必须重新检查清理和日切。
                 var record = slot.Record;
                 if (checkStartup && startupSettlement != null && !record.QuotaDayTag.HasValue && failure == AdmissionReason.Accepted)
-                    record = record.WithStartupDay(startupSettlement.Tag);
+                    record = record.CopyForRetention(startupSettlement.Tag);
                 pinned = index;
                 lease = new HeadLease(this, index, slot.Lease, record, failure);
                 decision = QueueTakeDecision.Taken;
@@ -684,7 +763,7 @@ namespace Logos
                     Interlocked.Decrement(ref queuedByLevel[(int)slot.Record.Level]);
                     errorStreak = slot.Partition == 1 ? Math.Min(ErrorWeight, errorStreak + 1) : 0;
                     ResetSlot(ref part, ref slot);
-                    part.Returned.Push(pinned);
+                    (part.HasBuffer(pinned) ? part.BufferedReturned : part.Returned).Push(pinned);
                     lastRemovedIndex = pinned;
                     lastRemovedLease = lease.Lease;
                 }
@@ -711,6 +790,7 @@ namespace Logos
             Interlocked.Decrement(ref part.Count);
             Interlocked.Add(ref part.Bytes, -slot.Bytes);
             slot.Bytes = 0;
+            (slot.Record as BorrowedLogRecord)?.ClearBorrowedFields();
             slot.Record = null;
             slot.State = SlotState.Free;
         }

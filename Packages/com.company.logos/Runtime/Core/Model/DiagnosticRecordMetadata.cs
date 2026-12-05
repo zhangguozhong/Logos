@@ -256,6 +256,7 @@ namespace Logos
                 throw new ArgumentOutOfRangeException();
             return checked(LoggingOptions.FixedRecordBytes + 2 * checked(messageChars + stackChars) + (metadata?.MemoryBytes ?? 0));
         }
-        public static int Of(LogRecord record) => Estimate(record.Message.Length, record.Stack.Length, record.DiagnosticMetadata);
+        public static int Of(LogRecord record) => Of((ILogRecordView)record);
+        internal static int Of(ILogRecordView record) => Estimate(record.MessageLength, record.Stack.Length, record.DiagnosticMetadata);
     }
 }

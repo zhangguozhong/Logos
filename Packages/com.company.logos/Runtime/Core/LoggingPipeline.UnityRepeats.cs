@@ -77,18 +77,18 @@ namespace Logos
                 if (Delta < long.MaxValue) Delta++;
             }
 
-            internal void Remember(LogRecord record, DiagnosticControlState control, long repeats, long now, int queueSlot)
+            internal void Remember(long sequence, DateTime utc, QuotaDayTag? tag, string text, string trace, DiagnosticControlState control, long repeats, long now, int queueSlot)
             {
-                FirstSequence = record.Sequence;
-                FirstUtc = record.UtcTimestamp;
+                FirstSequence = sequence;
+                FirstUtc = utc;
                 FirstQueueSlot = queueSlot;
                 Delta = repeats;
                 PendingCount = 0;
                 FailedEvictionAt = -TimeSpan.TicksPerSecond;
                 Origin = control;
-                Tag = record.QuotaDayTag;
-                message.SetTarget(record.Message);
-                stack.SetTarget(record.Stack);
+                Tag = tag;
+                message.SetTarget(text);
+                stack.SetTarget(trace);
                 LastAttempt = now;
             }
         }

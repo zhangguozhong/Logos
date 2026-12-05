@@ -3,7 +3,7 @@ using System.Globalization;
 using System.Threading;
 namespace Logos
 {
-    public sealed class LogRecord
+    public sealed class LogRecord : ILogRecordView
     {
         public DiagnosticRecordMetadata DiagnosticMetadata
         {
@@ -51,6 +51,15 @@ namespace Logos
             appendSequence = value == null;
             return value ?? recordPrefix;
         }
+        bool ILogRecordView.IsUnitySidecar => IsUnitySidecar;
+        internal bool HasBorrowedText => false;
+        internal int MessageLength => Message.Length;
+        internal ReadOnlySpan<char> MessageSpan => Message.AsSpan();
+        bool ILogRecordView.HasBorrowedText => false;
+        int ILogRecordView.MessageLength => MessageLength;
+        ReadOnlySpan<char> ILogRecordView.MessageSpan => MessageSpan;
+        string ILogRecordView.GetIdForEncoding(out bool appendSequence) => GetIdForEncoding(out appendSequence);
+
         public long Sequence
         {
             get;
