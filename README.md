@@ -16,6 +16,19 @@ https://github.com/zhangguozhong/Logos.git?path=/Packages/com.company.logos
 2. 使用 `LogosLog` 记录业务日志，默认仅接收显式上报。宿主可选择采集 Unity 异常，或同时采集 Error 和 Assert。在关键业务节点使用 `KeyInfo`，登录、切号和登出时更新诊断 UID。[分级与丢弃](Packages/com.company.logos/Documentation~/log-levels.md) · [登录、切号与安全卸载](Packages/com.company.logos/Documentation~/Lifecycle.md)
 3. 需要回捞时注入上传服务并提供当前授权。宿主卸载前在主线程轮询停止入口，直到会话允许卸载。[上传与回捞](Packages/com.company.logos/Documentation~/transport.md)
 
+## 高频业务日志怎么写
+
+Unity 2022.3 默认使用 C# 9。在业务脚本顶部添加 `using Logos;`。固定消息或已有字符串直接传给 `Info`；消息包含变量时，用固定模板和已有参数调用 `InfoFormat`。
+
+```csharp
+LogosLog.Info("进入结算页", "checkout.open");
+LogosLog.InfoFormat("下载任务 {0} 已完成 {1}%", taskId, percent);
+```
+
+业务侧用 `+` 拼接变量、用 `$"..."` 插值或调用 `ToString()` 都可能在进入 SDK 前创建字符串，即使日志随后被限流，这笔成本也已经发生。复杂 Model 优先记录排障需要的 ID、状态码和数量。[Model 示例与完整快照的处理](Packages/com.company.logos/README.md#model-logging)
+
+使用内置本地存储时，常见短消息在缓存稳定且成功借到缓冲的条件下，提交一次可达到**生产线程 GC Alloc 0 B**。初始化、后台写入和业务参数求值各有自己的分配成本。[包内用法与回退条件](Packages/com.company.logos/README.md#low-allocation-info)
+
 ## 性能与适用范围
 
 本机 Unity 编辑器的三档五对测试中，默认实现的后台线程 CPU 波动在 100 条/s 时超过 15% 门槛，1,000 和 10,000 条/s 两档在本轮达标。Android/iOS 真机帧耗时、持续能耗及宿主卸载仍待验证。[最新压测结果](Docs/benchmarks/unity-mixed-load.md)
